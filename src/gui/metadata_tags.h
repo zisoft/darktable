@@ -16,12 +16,38 @@
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
 
-gchar *dt_metadata_tags_get_selected();
+#ifndef METADATA_TAGS_H
+#define METADATA_TAGS_H
+
+#include <glib.h>
+#include <gtk/gtk.h>
+
+G_BEGIN_DECLS
+
+/** a tag to add to the metadata list.
+ *  name is NULL for tags the IPTC reference does not know, in which case
+ *  the caller should derive a display name itself */
+typedef struct dt_metadata_tag_t
+{
+  gchar *tagname;  // exiv2 tagname, e.g. "Xmp.iptc.CreatorContactInfo/Iptc4xmpCore:CiAdrCity,XmpText"
+  gchar *name;     // display name suggested by the IPTC reference, or NULL
+} dt_metadata_tag_t;
+
+void dt_metadata_tag_free(gpointer data);
+GList *dt_metadata_tag_list_free(GList *list);
+
+/** the tags of the currently selected dialog row. a struct row yields one
+ *  item per member. free the result with dt_metadata_tag_list_free() */
+GList *dt_metadata_tags_get_selected();
+
 GtkWidget *dt_metadata_tags_dialog(GtkWidget *parent, gpointer metadata_activated_callback, gpointer user_data);
+
+G_END_DECLS
+
+#endif // METADATA_TAGS_H
 
 // clang-format off
 // modelines: These editor modelines have been set for all relevant files by tools/update_modelines.py
 // vim: shiftwidth=2 expandtab tabstop=2 cindent
 // kate: tab-indents: off; indent-width 2; replace-tabs on; indent-mode cstyle; remove-trailing-spaces modified;
 // clang-format on
-
