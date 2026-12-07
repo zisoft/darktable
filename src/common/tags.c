@@ -161,24 +161,45 @@ static void _tags_undo_data_free(gpointer data)
   g_list_free_full(l, _undo_tags_free);
 }
 
-gboolean dt_tag_new(const char *name,
-                    guint *tagid)
+// spaces around the hierarchy separator only exist to keep it legible in a
+// flat list display, so "cities | london" is stored as "cities|london"
+static gchar *_sanitize_tag_name(const char *name)
+{
+  if(!name) return NULL;
+  gchar **const tokens = g_strsplit(name, "|", -1);
+  GString *const sanitized = g_string_new(NULL);
+  for(gchar **token = tokens; *token; token++)
+  {
+    g_strstrip(*token);
+    if(sanitized->len) g_string_append_c(sanitized, '|');
+    g_string_append(sanitized, *token);
+  }
+  g_strfreev(tokens);
+  return g_string_free(sanitized, FALSE);
+}
+
+gboolean dt_tag_new(const char *name, guint *tagid)
 {
   int rt;
   sqlite3_stmt *stmt;
-
-  if(!name || name[0] == '\0') return FALSE; // no tagid name.
+  gchar *const clean_name = _sanitize_tag_name(name);
+  if(!clean_name || clean_name[0] == '\0')
+  {
+    g_free(clean_name);
+    return FALSE; // no tagid name.
+  }
 
   DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
                               "SELECT id FROM data.tags WHERE name = ?1", -1, &stmt,
                               NULL);
-  DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 1, name, -1, SQLITE_TRANSIENT);
+  DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 1, clean_name, -1, SQLITE_TRANSIENT);
   rt = sqlite3_step(stmt);
   if(rt == SQLITE_ROW)
   {
     // tagid already exists.
     if(tagid != NULL) *tagid = sqlite3_column_int64(stmt, 0);
     sqlite3_finalize(stmt);
+    g_free(clean_name);
     return TRUE;
   }
   sqlite3_finalize(stmt);
@@ -186,7 +207,7 @@ gboolean dt_tag_new(const char *name,
   DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
                               "INSERT INTO data.tags (id, name) VALUES (NULL, ?1)",
                               -1, &stmt, NULL);
-  DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 1, name, -1, SQLITE_TRANSIENT);
+  DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 1, clean_name, -1, SQLITE_TRANSIENT);
   sqlite3_step(stmt);
   sqlite3_finalize(stmt);
 
@@ -194,11 +215,11 @@ gboolean dt_tag_new(const char *name,
   DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
                               "SELECT id FROM data.tags WHERE name = ?1", -1,
                               &stmt, NULL);
-  DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 1, name, -1, SQLITE_TRANSIENT);
+  DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 1, clean_name, -1, SQLITE_TRANSIENT);
   if(sqlite3_step(stmt) == SQLITE_ROW) id = sqlite3_column_int(stmt, 0);
   sqlite3_finalize(stmt);
 
-  if(id && g_strstr_len(name, -1, "darktable|") == name)
+  if(id && g_strstr_len(clean_name, -1, "darktable|") == clean_name)
   {
     DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
                                 "INSERT INTO memory.darktable_tags (tagid) VALUES (?1)",
@@ -211,6 +232,7 @@ gboolean dt_tag_new(const char *name,
   if(tagid != NULL)
     *tagid = id;
 
+  g_free(clean_name);
   return TRUE;
 }
 
@@ -338,18 +360,28 @@ gchar *dt_tag_get_name(const guint tagid)
 void dt_tag_rename(const guint tagid, const gchar *new_tagname)
 {
   sqlite3_stmt *stmt;
+  gchar *const clean_name = _sanitize_tag_name(new_tagname);
 
-  if(!new_tagname || !new_tagname[0]) return;
-  if(dt_tag_exists(new_tagname, NULL)) return;
+  if(!clean_name || !clean_name[0])
+  {
+    g_free(clean_name);
+    return;
+  }
+  if(dt_tag_exists(clean_name, NULL))
+  {
+    g_free(clean_name);
+    return;
+  }
 
   DT_DEBUG_SQLITE3_PREPARE_V2
     (dt_database_get(darktable.db),
      "UPDATE data.tags SET name = ?2 WHERE id = ?1", -1, &stmt, NULL);
   DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, tagid);
-  DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 2, new_tagname, -1, SQLITE_TRANSIENT);
+  DT_DEBUG_SQLITE3_BIND_TEXT(stmt, 2, clean_name, -1, SQLITE_TRANSIENT);
   sqlite3_step(stmt);
   sqlite3_finalize(stmt);
 
+  g_free(clean_name);
 }
 
 gboolean dt_tag_exists(const char *name, guint *tagid)

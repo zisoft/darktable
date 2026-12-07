@@ -612,6 +612,25 @@ static void _init_treeview(dt_lib_module_t *self,
   dt_tag_free_result(&tags);
 }
 
+// display only: pad the hierarchy separator with spaces, so
+// "Cities|London" is shown as "Cities | London". stored tag names
+// keep the bare "|"
+static gchar *_tag_separator_pretty(const gchar *tag)
+{
+  if (!tag) return NULL;
+  // up to two spaces per separator: "a|b|c" -> "a | b | c"
+  gchar *pretty = g_malloc(2 * strlen(tag) + 1);
+  gchar *dst = pretty;
+  for(const char *src = tag; *src; src++)
+  {
+    if(*src == '|') *dst++ = ' ';
+    *dst++ = *src;
+    if(*src == '|') *dst++ = ' ';
+  }
+  *dst = '\0';
+  return pretty;
+}
+
 static void _tree_tagname_show(GtkTreeViewColumn *col,
                                GtkCellRenderer *renderer,
                                GtkTreeModel *model,
@@ -641,18 +660,21 @@ static void _tree_tagname_show(GtkTreeViewColumn *col,
 
   const gboolean istag = !(flags & DT_TF_CATEGORY) && tagid;
 
+  gchar *const disp = _tag_separator_pretty(hide ? name : path);
+
   if((dictionary_view && !count) || (!dictionary_view && count <= 1))
   {
     coltext = g_markup_printf_escaped
-      (istag ? "%s" : "<i>%s</i>", hide ? name : path);
+      (istag ? "%s" : "<i>%s</i>", disp);
   }
   else
   {
     coltext = g_markup_printf_escaped
-      (istag ? "%s (%d)" : "<i>%s</i> (%d)", hide ? name : path, count);
+      (istag ? "%s (%d)" : "<i>%s</i> (%d)", disp, count);
   }
   g_object_set(renderer, "markup", coltext, NULL);
   g_free(coltext);
+  g_free(disp);
   g_free(name);
   g_free(path);
 }
