@@ -19,6 +19,7 @@
 #include "common/iptc_reference.h"
 #include "common/collection.h"
 #include "common/darktable.h"
+#include "common/gdk_event_utils.h"
 #include "common/debug.h"
 #include "control/signal.h"
 #include "dtgtk/button.h"
@@ -49,16 +50,21 @@ typedef struct dt_lib_metadata_t
 {
   GHashTable *metadata_texts;
   GHashTable *metadata_counts;
-  GList *setting_names;
   GtkWidget *grid, *button_box, *apply_button, *cancel_button, *delete_button;
+  GtkWidget *panel_sw;
+  gint panel_cap_none;
+  gboolean panel_drag;
+  int panel_drag_y, panel_drag_h;
   GtkWidget *dialog;
   GtkListStore *liststore;
   GtkTreeView *tree_view;
   GList *last_act_on;
+  GList *setting_names;
   GList *metadata_to_delete;
   int num_grid_rows;
   int act_on_count;
   int add_counter;
+  char *last_family;
   gboolean needs_rebuild;
 } dt_lib_metadata_t;
 
@@ -128,6 +134,7 @@ static GtkLabel *_get_label_from_grid_at_row(const uint32_t row, dt_lib_module_t
   dt_lib_metadata_t *d = (dt_lib_metadata_t *)self->data;
 
   GtkWidget *cell = gtk_grid_get_child_at(GTK_GRID(d->grid), 0, row);
+  if(!cell) return NULL;
   GtkLabel *label = g_object_get_data(G_OBJECT(cell), "label");
   return label;
 }
@@ -137,6 +144,7 @@ static GtkTextView *_get_textview_from_grid_at_row(const uint32_t row, dt_lib_mo
   dt_lib_metadata_t *d = (dt_lib_metadata_t *)self->data;
 
   GtkWidget *cell = gtk_grid_get_child_at(GTK_GRID(d->grid), 1, row);
+  if(!cell) return NULL;
   GtkTextView *textview = g_object_get_data(G_OBJECT(cell), "textview");
   return textview;
 }
@@ -170,6 +178,7 @@ static GtkTextView *_get_textview_by_key(const uint32_t key,
   for(int row = 0; row < d->num_grid_rows; row++)
   {
     GtkWidget *cell = gtk_grid_get_child_at(GTK_GRID(d->grid), 1, row);
+    if(!cell) continue;
     const uint32_t metadata_key = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(cell), "key"));
     if(metadata_key == key)
     {
@@ -202,6 +211,7 @@ static int _stored_rows_left(GtkTextView *tv, dt_lib_metadata_t *d)
   for(unsigned int row = 0; row < d->num_grid_rows; row++)
   {
     GtkWidget *cell = gtk_grid_get_child_at(GTK_GRID(d->grid), 1, row);
+    if(!cell) continue;
     GtkTextView *other = g_object_get_data(G_OBJECT(cell), "textview");
     if(!other) continue;
     if(GPOINTER_TO_INT(g_object_get_data(G_OBJECT(other), "key")) != key) continue;
@@ -220,6 +230,7 @@ static void _refresh_remove_buttons(GtkTextView *tv, dt_lib_metadata_t *d)
   for(unsigned int row = 0; row < d->num_grid_rows; row++)
   {
     GtkWidget *cell = gtk_grid_get_child_at(GTK_GRID(d->grid), 1, row);
+    if(!cell) continue;
     GtkTextView *other = g_object_get_data(G_OBJECT(cell), "textview");
     if(!other) continue;
     if(GPOINTER_TO_INT(g_object_get_data(G_OBJECT(other), "key")) != key) continue;
@@ -245,6 +256,7 @@ static void _value_row_remove_clicked(GtkButton *button, dt_lib_module_t *self)
     for(unsigned int row = 0; row < d->num_grid_rows; row++)
     {
       GtkWidget *cell = gtk_grid_get_child_at(GTK_GRID(d->grid), 1, row);
+    if(!cell) continue;
       if(g_object_get_data(G_OBJECT(cell), "textview") == tv)
       {
         gtk_grid_remove_row(GTK_GRID(d->grid), row);
@@ -278,6 +290,7 @@ static void _value_row_add_clicked(GtkButton *button, dt_lib_module_t *self)
   for(unsigned int i = 0; i < d->num_grid_rows; i++)
   {
     GtkWidget *cell = gtk_grid_get_child_at(GTK_GRID(d->grid), 1, i);
+    if(!cell) continue;
     if(g_object_get_data(G_OBJECT(cell), "textview") == tv)
     {
       row = i;
@@ -427,6 +440,7 @@ static void _metadata_changed_callback(gpointer instance,
   for(unsigned int row = 0; row < d->num_grid_rows && !dirty; row++)
   {
     GtkWidget *cell = gtk_grid_get_child_at(GTK_GRID(d->grid), 1, row);
+    if(!cell) continue;
     GtkTextView *textview = g_object_get_data(G_OBJECT(cell), "textview");
     if(!textview) continue;
 
@@ -475,6 +489,7 @@ static void _write_metadata(dt_lib_module_t *self)
   for(unsigned int i = 0; i < d->num_grid_rows; i++)
   {
     GtkWidget *cell = gtk_grid_get_child_at(GTK_GRID(d->grid), 1, i);
+    if(!cell) continue;
     GtkTextView *textview = g_object_get_data(G_OBJECT(cell), "textview");
     if(!textview) continue;
 
@@ -639,6 +654,12 @@ static void _update_layout(dt_lib_module_t *self)
     {
       GtkWidget *lb_cell = gtk_grid_get_child_at(GTK_GRID(d->grid), 0, row);
       GtkWidget *tv_cell = gtk_grid_get_child_at(GTK_GRID(d->grid), 1, row);
+      // header rows carry no entry cell; nothing to lay out there
+      if(!tv_cell)
+      {
+        row++;
+        continue;
+      }
       const uint32_t key = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(tv_cell), "key"));
 
       if(key == metadata->key)
@@ -780,6 +801,9 @@ static GtkTextView *_add_grid_row(dt_metadata_t *metadata, int row,
   gtk_container_add(GTK_CONTAINER(labelev), label);
   g_object_set_data(G_OBJECT(labelev), "label", label);
   gtk_grid_attach(grid, labelev, 0, row, 1, 1);
+  // indent the struct member labels under their section header
+  if(strchr(metadata->tagname, '/'))
+    gtk_widget_set_margin_start(labelev, DT_PIXEL_APPLY_DPI(10));
 
   GtkWidget *textview = gtk_text_view_new();
   // one action per row; the value rows of a key carry an occurrence suffix
@@ -809,6 +833,8 @@ static GtkTextView *_add_grid_row(dt_metadata_t *metadata, int row,
   gtk_widget_set_visible(unchanged, FALSE);
   gtk_text_view_add_child_in_window(GTK_TEXT_VIEW(textview), unchanged, GTK_TEXT_WINDOW_WIDGET, 0, 0);
 
+  // per-field vertical drag-resize with the height saved per field in
+  // darktablerc; users rely on enlarging fields for long values
   gchar *setting_name = g_strdup_printf("plugins/lighttable/metadata/%s_text_height", dt_metadata_get_tag_subkey(metadata->tagname));
   GtkWidget *swindow = dt_ui_resize_wrap(GTK_WIDGET(textview), 100, setting_name);
   d->setting_names = g_list_append(d->setting_names, setting_name);
@@ -869,8 +895,19 @@ static GtkTextView *_add_grid_row(dt_metadata_t *metadata, int row,
     g_signal_connect(btn_rem, "clicked", G_CALLBACK(_value_row_remove_clicked), self);
     dt_gui_box_add(GTK_BOX(btnbox), btn_add);
     dt_gui_box_add(GTK_BOX(btnbox), btn_rem);
+    // one entry line tall, so a row's height never depends on its buttons
+    const gint btn_h = DT_PIXEL_APPLY_DPI(8);
+    gtk_widget_set_size_request(btn_add, -1, btn_h);
+    gtk_widget_set_size_request(btn_rem, -1, btn_h);
     gtk_grid_attach(grid, btnbox, 2, row, 1, 1);
-    gtk_widget_set_valign(btnbox, GTK_ALIGN_START);
+    // the scroll wrap keeps a resize-handle margin below the entry; span
+    // the entry's visible box instead of the whole cell
+    gtk_widget_set_margin_bottom(btnbox, DT_RESIZE_HANDLE_SIZE);
+    // fill the row: its height is set by the entry beside them, so the
+    // buttons match the edit field whatever the grid budget shaves
+    gtk_widget_set_valign(btnbox, GTK_ALIGN_FILL);
+    gtk_widget_set_vexpand(btn_add, TRUE);
+    gtk_widget_set_vexpand(btn_rem, TRUE);
     gtk_widget_show_all(btnbox);
   }
 
@@ -893,6 +930,34 @@ static GtkTextView *_add_grid_row(dt_metadata_t *metadata, int row,
 // where they map one-to-one onto the values the xmp writer pairs into Bag
 // items; with several images selected the union of their values has no such
 // meaning and the rows keep the old single-entry display
+// insert the section header above the first member of a struct family and
+// return the row the member row belongs at; shared by both fill paths so a
+// rebuild on selection change does not drop the headers
+static int _struct_header_row(dt_lib_metadata_t *d, const char *tagname, int row)
+{
+  const char *slash = strchr(tagname, '/');
+  char *family = slash ? g_strndup(tagname, slash - tagname) : NULL;
+  if(family && (!d->last_family || strcmp(d->last_family, family) != 0))
+  {
+    dt_ipmd_tag_info_t info = { 0 };
+    const char *header_name = family;
+    if(dt_ipmd_tag_lookup(tagname, &info) && info.top && info.top->name)
+      header_name = info.top->name;
+
+    gtk_grid_insert_row(GTK_GRID(d->grid), row);
+    GtkWidget *header = gtk_label_new(header_name);
+    gtk_widget_set_halign(header, GTK_ALIGN_START);
+    gtk_style_context_add_class(gtk_widget_get_style_context(header),
+                                "dt-metadata-struct-header");
+    gtk_grid_attach(GTK_GRID(d->grid), header, 0, row, 1, 1);
+    d->num_grid_rows++;
+    row++;
+  }
+  g_free(d->last_family);
+  d->last_family = family;
+  return row;
+}
+
 static void _rebuild_rows(dt_lib_module_t *self)
 {
   dt_lib_metadata_t *d = (dt_lib_metadata_t *)self->data;
@@ -910,6 +975,8 @@ static void _rebuild_rows(dt_lib_module_t *self)
   gtk_widget_set_no_show_all(d->grid, FALSE);
 
   int row = 0;
+  g_free(d->last_family);
+  d->last_family = NULL;
   dt_pthread_mutex_lock(&darktable.metadata_threadsafe);
   for(GList *iter = dt_metadata_get_list(); iter; iter = iter->next)
   {
@@ -917,6 +984,8 @@ static void _rebuild_rows(dt_lib_module_t *self)
 
     if(metadata->internal)
       continue;
+
+    row = _struct_header_row(d, metadata->tagname, row);
 
     const int count = GPOINTER_TO_INT(g_hash_table_lookup(d->metadata_counts,
                                       GINT_TO_POINTER(metadata->key)));
@@ -1115,6 +1184,8 @@ static void _fill_grid(dt_lib_module_t *self)
   gtk_widget_set_no_show_all(d->grid, FALSE);
 
   int row = 0;
+  g_free(d->last_family);
+  d->last_family = NULL;
   dt_pthread_mutex_lock(&darktable.metadata_threadsafe);
   for(GList *iter = dt_metadata_get_list(); iter; iter = iter->next)
   {
@@ -1122,6 +1193,8 @@ static void _fill_grid(dt_lib_module_t *self)
 
     if(metadata->internal)
       continue;
+
+    row = _struct_header_row(d, metadata->tagname, row);
 
     g_hash_table_insert(d->metadata_texts,
                         GINT_TO_POINTER(metadata->key),
@@ -1391,6 +1464,86 @@ void set_preferences(GMenu *menu, GActionGroup *action_group, dt_lib_module_t *s
   g_menu_append(menu, _("preferences..."), "presets.preferences");
 }
 
+#define METADATA_HEIGHT_KEY "plugins/lighttable/metadata/windowheight"
+
+static void _apply_panel_cap(dt_lib_module_t *self)
+{
+  dt_lib_metadata_t *d = (dt_lib_metadata_t *)self->data;
+  const int height = dt_conf_get_int(METADATA_HEIGHT_KEY);
+  // the property accepts any positive gint; 0 caps at zero height and
+  // collapses the panel, so "no cap" means the property's own default
+  gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(d->panel_sw),
+                                             height > 0 ? height
+                                                         : d->panel_cap_none);
+}
+
+static gboolean _panel_handle_scroll(GtkWidget *widget, GdkEventScroll *event,
+                                     gpointer user_data)
+{
+  dt_lib_module_t *self = (dt_lib_module_t *)user_data;
+
+  if(!dt_modifier_is(dt_gdk_event_get_state(event), GDK_SHIFT_MASK | GDK_MOD1_MASK))
+    return FALSE;
+
+  int delta_y = 0;
+  if(!dt_gui_get_scroll_unit_delta((const GdkEvent *)event, &delta_y)) return FALSE;
+
+  dt_lib_metadata_t *d = (dt_lib_metadata_t *)self->data;
+  const int step = DT_PIXEL_APPLY_DPI(16);
+  int height = dt_conf_get_int(METADATA_HEIGHT_KEY);
+  if(height <= 0)
+    height = gtk_widget_get_allocated_height(d->panel_sw);
+  height += delta_y * step;
+  if(height < DT_PIXEL_APPLY_DPI(60)) height = DT_PIXEL_APPLY_DPI(60);
+  dt_conf_set_int(METADATA_HEIGHT_KEY, height);
+  _apply_panel_cap(self);
+  return TRUE;
+}
+
+static gboolean _panel_handle_press(GtkWidget *widget, GdkEventButton *event,
+                                    gpointer user_data)
+{
+  if(event->button != 1) return FALSE;
+
+  dt_lib_module_t *self = (dt_lib_module_t *)user_data;
+  dt_lib_metadata_t *d = (dt_lib_metadata_t *)self->data;
+
+  d->panel_drag = TRUE;
+  d->panel_drag_y = event->y_root;
+  const int height = dt_conf_get_int(METADATA_HEIGHT_KEY);
+  d->panel_drag_h = height > 0 ? height
+                               : gtk_widget_get_allocated_height(d->panel_sw);
+  gtk_grab_add(widget);
+  return TRUE;
+}
+
+static gboolean _panel_handle_motion(GtkWidget *widget, GdkEventMotion *event,
+                                     gpointer user_data)
+{
+  dt_lib_module_t *self = (dt_lib_module_t *)user_data;
+  dt_lib_metadata_t *d = (dt_lib_metadata_t *)self->data;
+
+  if(!d->panel_drag) return FALSE;
+
+  int height = d->panel_drag_h + (int)(event->y_root - d->panel_drag_y);
+  if(height < DT_PIXEL_APPLY_DPI(60)) height = DT_PIXEL_APPLY_DPI(60);
+  dt_conf_set_int(METADATA_HEIGHT_KEY, height);
+  _apply_panel_cap(self);
+  return TRUE;
+}
+
+static gboolean _panel_handle_release(GtkWidget *widget, GdkEventButton *event,
+                                      gpointer user_data)
+{
+  dt_lib_module_t *self = (dt_lib_module_t *)user_data;
+  dt_lib_metadata_t *d = (dt_lib_metadata_t *)self->data;
+
+  if(!d->panel_drag) return FALSE;
+  d->panel_drag = FALSE;
+  gtk_grab_remove(widget);
+  return TRUE;
+}
+
 void gui_init(dt_lib_module_t *self)
 {
   dt_lib_metadata_t *d = calloc(1, sizeof(dt_lib_metadata_t));
@@ -1402,6 +1555,7 @@ void gui_init(dt_lib_module_t *self)
 
   GtkWidget *grid = gtk_grid_new();
   d->grid = grid;
+  gtk_widget_set_name(grid, "dt-metadata-grid");
   gtk_grid_set_row_spacing(GTK_GRID(grid), DT_PIXEL_APPLY_DPI(0));
   gtk_grid_set_column_spacing(GTK_GRID(grid), DT_PIXEL_APPLY_DPI(10));
 
@@ -1410,7 +1564,35 @@ void gui_init(dt_lib_module_t *self)
   d->cancel_button = dt_action_button_new(self, N_("cancel"), _cancel_button_clicked, self,
                                          _("ignore changed metadata"), 0, 0);
   d->button_box = dt_gui_hbox(d->apply_button, d->cancel_button);
-  self->widget = dt_gui_vbox(grid, d->button_box);
+  // the panel grows with its rows up to a user-set cap, then scrolls. the
+  // cap is a maximum content height, never a minimum size request: a
+  // request the dock cannot honour makes the box renegotiate on every
+  // allocation and the panel jitters
+  d->panel_sw = gtk_scrolled_window_new(NULL, NULL);
+  gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(d->panel_sw),
+                                 GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+  gtk_scrolled_window_set_propagate_natural_height(
+      GTK_SCROLLED_WINDOW(d->panel_sw), TRUE);
+  gtk_widget_set_vexpand(d->panel_sw, TRUE);
+  gtk_container_add(GTK_CONTAINER(d->panel_sw), grid);
+  d->panel_cap_none = gtk_scrolled_window_get_max_content_height(
+      GTK_SCROLLED_WINDOW(d->panel_sw));
+  GtkWidget *handle = gtk_event_box_new();
+  gtk_widget_set_size_request(handle, -1, DT_PIXEL_APPLY_DPI(6));
+  gtk_style_context_add_class(gtk_widget_get_style_context(handle),
+                              "dt-metadata-resize-handle");
+  gtk_widget_set_tooltip_text(handle,
+                              _("drag to change height\n"
+                                "shift+alt+scroll to change height"));
+  gtk_widget_add_events(handle,
+                        GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK
+                          | GDK_POINTER_MOTION_MASK | GDK_SCROLL_MASK);
+  g_signal_connect(handle, "scroll-event", G_CALLBACK(_panel_handle_scroll), self);
+  g_signal_connect(handle, "button-press-event", G_CALLBACK(_panel_handle_press), self);
+  g_signal_connect(handle, "motion-notify-event", G_CALLBACK(_panel_handle_motion), self);
+  g_signal_connect(handle, "button-release-event", G_CALLBACK(_panel_handle_release), self);
+  self->widget = dt_gui_vbox(d->panel_sw, handle, d->button_box);
+  _apply_panel_cap(self);
   _fill_grid(self);
 
   /* lets signup for mouse over image change signals */
@@ -1434,6 +1616,7 @@ void gui_cleanup(dt_lib_module_t *self)
   // on finalization, freeing them here by hand would double-free
 
   g_list_free_full(d->setting_names, g_free);
+  g_free(d->last_family);
   g_list_free(d->last_act_on);
   g_hash_table_foreach(d->metadata_texts, _free_list_entry, NULL);
   g_hash_table_destroy(d->metadata_texts);

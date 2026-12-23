@@ -1897,6 +1897,30 @@ progressbar progress
   margin: 0.07em; /* match textview */
 }
 
+#dt-metadata-grid button
+{
+  min-height: 0px;
+  min-width: 0px;
+  padding: 0px;
+  font-size: 0.8em;
+}
+
+/* section header above the rows of one struct family */
+.dt-metadata-struct-header
+{
+  font-weight: bold;
+  margin-top: 0.35em;
+}
+
+/* drag handle below the metadata panel: sets the height cap */
+.dt-metadata-resize-handle
+{
+  min-height: 0.4em;
+  background-color: alpha(@section_label, 0.6);
+  margin: 0.05em 0;
+}
+
+
 /*---------------------
   - Set color pickers -
   ---------------------*/
