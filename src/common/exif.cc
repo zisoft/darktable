@@ -693,6 +693,24 @@ static bool _exif_read_xmp_tag(Exiv2::XmpData &xmpData,
 }
 #define FIND_XMP_TAG(key) _exif_read_xmp_tag(xmpData, &pos, key)
 
+// imports one xmp datum's text into the metadata database, dropping the
+// lang=/charset= prefix exiv2 prints into the string representation
+static void _xmp_value_import(dt_image_t *img, const char *tagname,
+                              const Exiv2::XmpData::iterator &pos)
+{
+  char *value = strdup(pos->toString().c_str());
+  char *adr = value;
+
+  // Skip any lang="" or charset=xxx
+  while(!strncmp(value, "lang=", 5) || !strncmp(value, "charset=", 8))
+  {
+    while(*value != ' ' && *value) value++;
+    while(*value == ' ') value++;
+  }
+  dt_metadata_set_import(img->id, tagname, value);
+  free(adr);
+}
+
 
 // FIXME: according to
 // http://www.exiv2.org/doc/classExiv2_1_1Metadatum.html#63c2b87249ba96679c29e01218169124
@@ -725,17 +743,22 @@ static bool _exif_decode_xmp_data(dt_image_t *img,
         dt_metadata_t *metadata = (dt_metadata_t *)iter->data;
         if(FIND_XMP_TAG(metadata->tagname))
         {
-          char *value = strdup(pos->toString().c_str());
-          char *adr = value;
+          _xmp_value_import(img, metadata->tagname, pos);
+          continue;
+        }
 
-          // Skip any lang="" or charset=xxx
-          while(!strncmp(value, "lang=", 5) || !strncmp(value, "charset=", 8))
-          {
-            while(*value != ' ' && *value) value++;
-            while(*value == ' ') value++;
-          }
-          dt_metadata_set_import(img->id, metadata->tagname, value);
-          free(adr);
+        // members of a Bag struct arrive indexed, family[n]/member; scan the
+        // indices in order so the stored value lists keep the Bag's order
+        // and the xmp writer can pair them into matching Bag items again
+        const char *slash = strchr(metadata->tagname, '/');
+        if(!slash) continue;
+        const std::string family(metadata->tagname, slash - metadata->tagname);
+        for(int n = 1;; n++)
+        {
+          const std::string index_key
+              = family + "[" + std::to_string(n) + "]" + slash;
+          if(!FIND_XMP_TAG(index_key)) break;
+          _xmp_value_import(img, metadata->tagname, pos);
         }
       }
       dt_pthread_mutex_unlock(&darktable.metadata_threadsafe);
