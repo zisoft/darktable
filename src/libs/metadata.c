@@ -16,6 +16,7 @@
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
 #include "common/metadata.h"
+#include "common/iptc_reference.h"
 #include "common/collection.h"
 #include "common/darktable.h"
 #include "common/debug.h"
@@ -56,8 +57,19 @@ typedef struct dt_lib_metadata_t
   GList *last_act_on;
   GList *metadata_to_delete;
   int num_grid_rows;
+  int act_on_count;
+  int add_counter;
   gboolean needs_rebuild;
 } dt_lib_metadata_t;
+
+static void _write_metadata(dt_lib_module_t *self);
+static void _rebuild_rows(dt_lib_module_t *self);
+static void _fill_one_textview(GtkTextView *textview,
+                               const int count,
+                               const char *text,
+                               const gboolean has_value);
+static GtkTextView *_add_grid_row(dt_metadata_t *metadata, int row,
+                                  const int occurrence, dt_lib_module_t *self);
 
 const char *name(dt_lib_module_t *self)
 {
@@ -141,7 +153,9 @@ static void _textbuffer_changed(GtkTextBuffer *buffer, dt_lib_module_t *self)
     GtkTextView *textview = _get_textview_from_grid_at_row(row, self);
 
     if(label)
-      changed |= _set_leave_unchanged(textview, GTK_WIDGET(label));
+      changed |= _set_leave_unchanged(textview, GTK_WIDGET(label))
+               | (g_object_get_data(G_OBJECT(textview), "row_value") != NULL
+                  && GPOINTER_TO_INT(g_object_get_data(G_OBJECT(textview), "row_removed")));
   }
 
   gtk_widget_set_sensitive(d->button_box, changed);
@@ -167,54 +181,139 @@ static GtkTextView *_get_textview_by_key(const uint32_t key,
   return NULL;
 }
 
-static void _clear_grid(dt_lib_module_t *self)
+// one grid row's worth of state: the stored value the row represents (NULL
+// when the row has none), so the write path can tell an untouched row from
+// an edited one without consulting the database again
+typedef struct
 {
-  dt_lib_metadata_t *d = (dt_lib_metadata_t *)self->data;
+  char *tagname;
+  char *text;
+  char *row_value;
+  gboolean removed;
+} dt_lib_metadata_row_t;
+
+// rows of a key that still hold a stored value and were not marked for
+// removal; the remove button stays disabled while only one is left, since
+// dropping the last value is done by clearing its text instead
+static int _stored_rows_left(GtkTextView *tv, dt_lib_metadata_t *d)
+{
+  const int key = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(tv), "key"));
+  int left = 0;
+  for(unsigned int row = 0; row < d->num_grid_rows; row++)
+  {
+    GtkWidget *cell = gtk_grid_get_child_at(GTK_GRID(d->grid), 1, row);
+    GtkTextView *other = g_object_get_data(G_OBJECT(cell), "textview");
+    if(!other) continue;
+    if(GPOINTER_TO_INT(g_object_get_data(G_OBJECT(other), "key")) != key) continue;
+    if(!g_object_get_data(G_OBJECT(other), "row_value")) continue;
+    if(GPOINTER_TO_INT(g_object_get_data(G_OBJECT(other), "row_removed"))) continue;
+    left++;
+  }
+  return left;
+}
+
+static void _refresh_remove_buttons(GtkTextView *tv, dt_lib_metadata_t *d)
+{
+  const int key = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(tv), "key"));
+  const int left = _stored_rows_left(tv, d);
 
   for(unsigned int row = 0; row < d->num_grid_rows; row++)
   {
     GtkWidget *cell = gtk_grid_get_child_at(GTK_GRID(d->grid), 1, row);
-    GtkTextView *textview = g_object_get_data(G_OBJECT(cell), "textview");
-    g_object_set_data(G_OBJECT(textview), "tv_multiple", GINT_TO_POINTER(FALSE));
-    GtkTextBuffer *buffer = gtk_text_view_get_buffer(textview);
-    gtk_text_buffer_set_text(buffer, "", -1);
-    gchar *text_orig = g_object_get_data(G_OBJECT(textview), "text_orig");
-    g_free(text_orig);
-    g_object_set_data(G_OBJECT(textview), "text_orig", g_strdup(""));
+    GtkTextView *other = g_object_get_data(G_OBJECT(cell), "textview");
+    if(!other) continue;
+    if(GPOINTER_TO_INT(g_object_get_data(G_OBJECT(other), "key")) != key) continue;
+
+    GtkWidget *btn = g_object_get_data(G_OBJECT(other), "btn_remove");
+    if(btn)
+      gtk_widget_set_sensitive(btn,
+                               g_object_get_data(G_OBJECT(other), "row_value") != NULL
+                                 ? left > 1
+                                 : TRUE);
   }
 }
 
-static void _fill_textview(gpointer key, gpointer value, gpointer user_data)
+static void _value_row_remove_clicked(GtkButton *button, dt_lib_module_t *self)
 {
-  dt_lib_module_t *self = (dt_lib_module_t *)user_data;
   dt_lib_metadata_t *d = (dt_lib_metadata_t *)self->data;
+  GtkTextView *tv = g_object_get_data(G_OBJECT(button), "tv");
+  if(!tv) return;
 
-  const uint32_t metadata_key = GPOINTER_TO_INT(key);
-  GList *texts = value;
-  const int count =  GPOINTER_TO_INT(g_hash_table_lookup(d->metadata_counts,
-                                     GINT_TO_POINTER(key)));
-
-  GtkTextView *textview = _get_textview_by_key(metadata_key, self);
-
-  if(textview)
+  if(!g_object_get_data(G_OBJECT(tv), "row_value"))
   {
-    g_object_set_data(G_OBJECT(textview), "tv_multiple", GINT_TO_POINTER(count == 1));
-    GtkTextBuffer *buffer = gtk_text_view_get_buffer(textview);
-
-    if(count <= 1)
-      gtk_text_buffer_set_text(buffer, "", -1);
-    else
+    // a row that was added and never filled in: take it away right away
+    for(unsigned int row = 0; row < d->num_grid_rows; row++)
     {
-      gchar *text = texts? texts->data : "";
-      gtk_text_buffer_set_text(buffer, text, -1);
-      gchar *text_orig = (gchar *)g_object_get_data(G_OBJECT(textview), "text_orig");
-      g_free(text_orig);
-      g_object_set_data(G_OBJECT(textview), "text_orig", g_strdup(text));
+      GtkWidget *cell = gtk_grid_get_child_at(GTK_GRID(d->grid), 1, row);
+      if(g_object_get_data(G_OBJECT(cell), "textview") == tv)
+      {
+        gtk_grid_remove_row(GTK_GRID(d->grid), row);
+        d->num_grid_rows--;
+        break;
+      }
+    }
+    return;
+  }
+
+  g_object_set_data(G_OBJECT(tv), "row_removed", GINT_TO_POINTER(TRUE));
+  gtk_widget_set_sensitive(GTK_WIDGET(tv), FALSE);
+  GtkWidget *label = g_object_get_data(G_OBJECT(tv), "label_widget");
+  if(label) gtk_widget_set_opacity(label, 0.5);
+  _refresh_remove_buttons(tv, d);
+  // marking does not touch any buffer, so recompute the apply button here
+  _textbuffer_changed(NULL, self);
+}
+
+static void _value_row_add_clicked(GtkButton *button, dt_lib_module_t *self)
+{
+  dt_lib_metadata_t *d = (dt_lib_metadata_t *)self->data;
+  GtkTextView *tv = g_object_get_data(G_OBJECT(button), "tv");
+  if(!tv) return;
+
+  const int key = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(tv), "key"));
+  dt_metadata_t *metadata = dt_metadata_get_metadata_by_keyid(key);
+  if(!metadata) return;
+
+  int row = -1;
+  for(unsigned int i = 0; i < d->num_grid_rows; i++)
+  {
+    GtkWidget *cell = gtk_grid_get_child_at(GTK_GRID(d->grid), 1, i);
+    if(g_object_get_data(G_OBJECT(cell), "textview") == tv)
+    {
+      row = i;
+      break;
     }
   }
+  if(row < 0) return;
+
+  GtkTextView *added = _add_grid_row(metadata, row + 1, -1, self);
+  _fill_one_textview(added, 2, NULL, FALSE);
+  gtk_widget_grab_focus(GTK_WIDGET(added));
 }
 
-static void _write_metadata(dt_lib_module_t *self);
+static void _fill_one_textview(GtkTextView *textview,
+                               const int count,
+                               const char *text,
+                               const gboolean has_value)
+{
+  g_object_set_data(G_OBJECT(textview), "tv_multiple", GINT_TO_POINTER(count == 1));
+  GtkTextBuffer *buffer = gtk_text_view_get_buffer(textview);
+
+  if(count <= 1 || !has_value)
+  {
+    gtk_text_buffer_set_text(buffer, "", -1);
+    g_object_set_data_full(G_OBJECT(textview), "row_value", NULL, g_free);
+  }
+  else
+  {
+    gtk_text_buffer_set_text(buffer, text, -1);
+    g_object_set_data_full(G_OBJECT(textview), "row_value", g_strdup(text), g_free);
+    // replacing a qdata with a destroy notify frees the old value, so no
+    // manual g_free here or the notify double-frees
+    g_object_set_data_full(G_OBJECT(textview), "text_orig", g_strdup(text), g_free);
+  }
+}
+
 
 static void _free_list_entry(gpointer key, gpointer value, gpointer user_data)
 {
@@ -272,6 +371,7 @@ void gui_update(dt_lib_module_t *self)
   // this in a single pass, everything else takes ages.
   gchar *images = dt_act_on_get_query(FALSE);
   const uint32_t imgs_count = g_list_length((GList *)imgs);
+  d->act_on_count = (int)imgs_count;
 
   g_hash_table_foreach(d->metadata_texts, _free_list_entry, d);
   g_hash_table_foreach(d->metadata_counts, _reset_count_entry, d);
@@ -286,7 +386,9 @@ void gui_update(dt_lib_module_t *self)
       const dt_metadata_count_t *c = iter->data;
 
       GList *texts = g_hash_table_lookup(d->metadata_texts, GINT_TO_POINTER(c->key));
-      texts = g_list_prepend(texts, g_strdup(c->value));
+      // append, not prepend: the query orders values by first insertion, and
+      // that is the order the xmp writer pairs Bag items in
+      texts = g_list_append(texts, g_strdup(c->value));
       g_hash_table_replace(d->metadata_texts,
                            GINT_TO_POINTER(c->key),
                            texts);
@@ -298,8 +400,7 @@ void gui_update(dt_lib_module_t *self)
   }
 
   DT_ENTER_GUI_UPDATE();
-  _clear_grid(self);
-  g_hash_table_foreach(d->metadata_texts, _fill_textview, self);
+  _rebuild_rows(self);
   DT_LEAVE_GUI_UPDATE();
 
   _textbuffer_changed(NULL, self);
@@ -309,6 +410,38 @@ void gui_update(dt_lib_module_t *self)
 static void _image_selection_changed_callback(gpointer instance,
                                               dt_lib_module_t *self)
 {
+  dt_lib_gui_queue_update(self);
+}
+
+// undo and imports change the database behind the panel's back; without a
+// listener the grid keeps showing pre-undo values until the selection
+// changes. unsaved edits must survive, so the refetch is forced only while
+// every row still matches its stored value
+static void _metadata_changed_callback(gpointer instance,
+                                       const int type,
+                                       dt_lib_module_t *self)
+{
+  dt_lib_metadata_t *d = (dt_lib_metadata_t *)self->data;
+
+  gboolean dirty = FALSE;
+  for(unsigned int row = 0; row < d->num_grid_rows && !dirty; row++)
+  {
+    GtkWidget *cell = gtk_grid_get_child_at(GTK_GRID(d->grid), 1, row);
+    GtkTextView *textview = g_object_get_data(G_OBJECT(cell), "textview");
+    if(!textview) continue;
+
+    gchar *text = _get_buffer_text(textview);
+    const gchar *text_orig = g_object_get_data(G_OBJECT(textview), "text_orig");
+    const gboolean differs = text_orig && !_is_leave_unchanged(GTK_TEXT_VIEW(textview))
+                           ? strcmp(text, text_orig)
+                           : text[0] != 0;
+    g_free(text);
+    dirty = differs;
+  }
+  if(dirty) return;
+
+  g_list_free(d->last_act_on);
+  d->last_act_on = NULL;
   dt_lib_gui_queue_update(self);
 }
 
@@ -330,36 +463,60 @@ static void _append_kv(GList **l,
   *l = g_list_append(*l, (gchar *)value);
 }
 
-static void _metadata_set_list(const int i,
-                               GList **key_value,
-                               dt_lib_module_t *self)
-{
-  dt_lib_metadata_t *d = (dt_lib_metadata_t *)self->data;
-
-  GtkWidget *cell = gtk_grid_get_child_at(GTK_GRID(d->grid), 1, i);
-  GtkTextView *textview = g_object_get_data(G_OBJECT(cell), "textview");
-  if(!textview) return;
-  const char *tagname = (char *)g_object_get_data(G_OBJECT(textview), "tagname");
-
-  gchar *metadata = _get_buffer_text(GTK_TEXT_VIEW(textview));
-  const gchar *text_orig = g_object_get_data(G_OBJECT(textview), "text_orig");
-  const gboolean this_changed = text_orig
-                                && !_is_leave_unchanged(textview)
-                              ? strcmp(metadata, text_orig)
-                              : metadata[0] != 0;
-  if(this_changed)
-    _append_kv(key_value, tagname, metadata);
-  else
-    g_free(metadata);
-}
-
 static void _write_metadata(dt_lib_module_t *self)
 {
   dt_lib_metadata_t *d = self->data;
 
-  GList *key_value = NULL;
+  // collect the rows once: the write path replaces a key's values wholesale,
+  // so keys no row touched stay out, and keys a row touched must send every
+  // surviving row - the untouched ones carry the siblings that would
+  // otherwise be dropped
+  GList *rows = NULL;
   for(unsigned int i = 0; i < d->num_grid_rows; i++)
-    _metadata_set_list(i, &key_value, self);
+  {
+    GtkWidget *cell = gtk_grid_get_child_at(GTK_GRID(d->grid), 1, i);
+    GtkTextView *textview = g_object_get_data(G_OBJECT(cell), "textview");
+    if(!textview) continue;
+
+    dt_lib_metadata_row_t *r = g_malloc0(sizeof(dt_lib_metadata_row_t));
+    r->tagname = g_object_get_data(G_OBJECT(textview), "tagname");
+    r->text = _get_buffer_text(textview);
+    r->row_value = g_object_get_data(G_OBJECT(textview), "row_value");
+    r->removed = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(textview), "row_removed"));
+    rows = g_list_append(rows, r);
+  }
+
+  GHashTable *active = g_hash_table_new(g_str_hash, g_str_equal);
+  for(GList *it = rows; it; it = it->next)
+  {
+    const dt_lib_metadata_row_t *r = it->data;
+    const gboolean changed = r->removed
+                           ? r->row_value != NULL
+                           : (r->row_value ? strcmp(r->text, r->row_value)
+                                           : r->text[0] != 0);
+    if(changed)
+      g_hash_table_add(active, (gpointer)r->tagname);
+  }
+
+  GList *key_value = NULL;
+  for(GList *it = rows; it; it = it->next)
+  {
+    const dt_lib_metadata_row_t *r = it->data;
+    if(r->removed) continue;
+    if(!g_hash_table_contains(active, r->tagname)) continue;
+    // an empty row that was never filled in adds nothing
+    if(!r->row_value && !r->text[0]) continue;
+    _append_kv(&key_value, r->tagname, g_strdup(r->text));
+  }
+
+  g_hash_table_unref(active);
+  for(GList *it = rows; it; it = it->next)
+  {
+    dt_lib_metadata_row_t *r = it->data;
+    g_free(r->text);
+    g_free(r);
+  }
+  g_list_free(rows);
 
   if(key_value && d->last_act_on)
   {
@@ -607,7 +764,8 @@ static void _metadata_reset_cb(GtkGestureSingle *gesture, int n_press,
   }
 }
 
-static void _add_grid_row(dt_metadata_t *metadata, int row, dt_lib_module_t *self)
+static GtkTextView *_add_grid_row(dt_metadata_t *metadata, int row,
+                                  const int occurrence, dt_lib_module_t *self)
 {
   dt_lib_metadata_t *d = (dt_lib_metadata_t *)self->data;
 
@@ -624,7 +782,16 @@ static void _add_grid_row(dt_metadata_t *metadata, int row, dt_lib_module_t *sel
   gtk_grid_attach(grid, labelev, 0, row, 1, 1);
 
   GtkWidget *textview = gtk_text_view_new();
-  dt_action_define(DT_ACTION(self), NULL, metadata->name, textview, &dt_action_def_entry);
+  // one action per row; the value rows of a key carry an occurrence suffix
+  // so their names stay unique
+  char action_name[256];
+  if(occurrence > 0)
+    g_snprintf(action_name, sizeof(action_name), "%s v%d", metadata->name, occurrence);
+  else if(occurrence < 0)
+    g_snprintf(action_name, sizeof(action_name), "%s new%d", metadata->name, ++d->add_counter);
+  else
+    g_strlcpy(action_name, metadata->name, sizeof(action_name));
+  dt_action_define(DT_ACTION(self), NULL, action_name, textview, &dt_action_def_entry);
   gtk_widget_set_tooltip_text(textview,
             _("metadata text"
             "\nctrl+enter inserts a new line (caution, may not be compatible with standard metadata)"
@@ -673,7 +840,107 @@ static void _add_grid_row(dt_metadata_t *metadata, int row, dt_lib_module_t *sel
   g_signal_connect(buffer, "changed", G_CALLBACK(_textbuffer_changed), self);
   gtk_widget_set_hexpand(textview, TRUE);
   gtk_widget_set_vexpand(textview, TRUE);
+
+  // add/remove buttons for the stored values of this row; only meaningful
+  // for a single-image selection, where the rows map to written values.
+  // Mirror the writer's predicate in _xmp_set_metadata_value(): repeats are
+  // emitted only for struct members of multi-occurrence properties, so
+  // those are the only rows that get buttons; plain properties, single
+  // structs and unknown tags cannot hold two values and get none
+  gboolean repeatable = FALSE;
+  dt_ipmd_tag_info_t ipmd_info = { NULL, NULL };
+  if(dt_iptc_reference_ensure_loaded()
+     && dt_ipmd_tag_lookup(metadata->tagname, &ipmd_info)
+     && ipmd_info.member && ipmd_info.top)
+    repeatable = g_strcmp0(ipmd_info.top->propoccurrence, "multi") == 0;
+
+  if(repeatable && d->act_on_count == 1)
+  {
+    GtkWidget *btnbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
+    GtkWidget *btn_add = gtk_button_new_with_label("+");
+    GtkWidget *btn_rem = gtk_button_new_with_label("\xe2\x88\x92");
+    gtk_widget_set_tooltip_text(btn_add, _("add another value for this field"));
+    gtk_widget_set_tooltip_text(btn_rem, _("remove this value"));
+    g_object_set_data(G_OBJECT(btn_add), "tv", textview);
+    g_object_set_data(G_OBJECT(btn_rem), "tv", textview);
+    g_object_set_data(G_OBJECT(textview), "btn_remove", btn_rem);
+    g_object_set_data(G_OBJECT(textview), "label_widget", labelev);
+    g_signal_connect(btn_add, "clicked", G_CALLBACK(_value_row_add_clicked), self);
+    g_signal_connect(btn_rem, "clicked", G_CALLBACK(_value_row_remove_clicked), self);
+    dt_gui_box_add(GTK_BOX(btnbox), btn_add);
+    dt_gui_box_add(GTK_BOX(btnbox), btn_rem);
+    gtk_grid_attach(grid, btnbox, 2, row, 1, 1);
+    gtk_widget_set_valign(btnbox, GTK_ALIGN_START);
+    gtk_widget_show_all(btnbox);
+  }
+
+  // rows added at runtime (the + button) would stay hidden while the grid
+  // carries no_show_all; dt_ui_resize_wrap hands back an event box around a
+  // scroll wrap, so show the wrapper recursively and re-hide the
+  // "<leave unchanged>" child, which _textbuffer_changed reveals later
+  gtk_widget_show(label);
+  gtk_widget_show(labelev);
+  gtk_widget_show_all(swindow);
+  gtk_widget_set_visible(unchanged, FALSE);
+
   d->num_grid_rows++;
+
+  return GTK_TEXT_VIEW(textview);
+}
+
+// rebuilds every grid row: one per definition, plus one per further stored
+// value of that key. the extra rows exist for a single-image selection only,
+// where they map one-to-one onto the values the xmp writer pairs into Bag
+// items; with several images selected the union of their values has no such
+// meaning and the rows keep the old single-entry display
+static void _rebuild_rows(dt_lib_module_t *self)
+{
+  dt_lib_metadata_t *d = (dt_lib_metadata_t *)self->data;
+
+  for(int i = d->num_grid_rows - 1; i >= 0; i--)
+    gtk_grid_remove_row(GTK_GRID(d->grid), i);
+
+  // the rows are recreated below, so the setting names they registered are
+  // due again; the settings themselves live in the config, not here
+  g_list_free_full(d->setting_names, g_free);
+  d->setting_names = NULL;
+
+  d->num_grid_rows = 0;
+
+  gtk_widget_set_no_show_all(d->grid, FALSE);
+
+  int row = 0;
+  dt_pthread_mutex_lock(&darktable.metadata_threadsafe);
+  for(GList *iter = dt_metadata_get_list(); iter; iter = iter->next)
+  {
+    dt_metadata_t *metadata = (dt_metadata_t *)iter->data;
+
+    if(metadata->internal)
+      continue;
+
+    const int count = GPOINTER_TO_INT(g_hash_table_lookup(d->metadata_counts,
+                                      GINT_TO_POINTER(metadata->key)));
+    const GList *texts = g_hash_table_lookup(d->metadata_texts,
+                                             GINT_TO_POINTER(metadata->key));
+
+    GtkTextView *tv = _add_grid_row(metadata, row++, 0, self);
+    _fill_one_textview(tv, count, texts ? texts->data : NULL, texts != NULL);
+
+    if(d->act_on_count == 1 && texts && texts->next)
+    {
+      int occurrence = 1;
+      for(const GList *t = texts->next; t; t = t->next, occurrence++)
+      {
+        GtkTextView *extra = _add_grid_row(metadata, row++, occurrence, self);
+        _fill_one_textview(extra, count, (const char *)t->data, TRUE);
+      }
+    }
+    _refresh_remove_buttons(tv, d);
+  }
+  dt_pthread_mutex_unlock(&darktable.metadata_threadsafe);
+
+  gtk_widget_show_all(d->grid);
+  gtk_widget_set_no_show_all(d->grid, TRUE);
 }
 
 static void _toggled_callback(gchar *path_str,
@@ -843,6 +1110,7 @@ static void _fill_grid(dt_lib_module_t *self)
   d->metadata_to_delete = NULL;
 
   d->num_grid_rows = 0;
+  d->add_counter = 0;
 
   gtk_widget_set_no_show_all(d->grid, FALSE);
 
@@ -862,7 +1130,7 @@ static void _fill_grid(dt_lib_module_t *self)
                         GINT_TO_POINTER(metadata->key),
                         GINT_TO_POINTER(0));
 
-    _add_grid_row(metadata, row, self);
+    _add_grid_row(metadata, row, 0, self);
     row++;
   }
   dt_pthread_mutex_unlock(&darktable.metadata_threadsafe);
@@ -1147,6 +1415,7 @@ void gui_init(dt_lib_module_t *self)
 
   /* lets signup for mouse over image change signals */
   DT_CONTROL_SIGNAL_HANDLE(DT_SIGNAL_MOUSE_OVER_IMAGE_CHANGE, _image_selection_changed_callback);
+  DT_CONTROL_SIGNAL_HANDLE(DT_SIGNAL_METADATA_CHANGED, _metadata_changed_callback);
 
   // and 2 other interesting signals:
   DT_CONTROL_SIGNAL_HANDLE(DT_SIGNAL_SELECTION_CHANGED, _image_selection_changed_callback);
@@ -1160,14 +1429,9 @@ void gui_init(dt_lib_module_t *self)
 void gui_cleanup(dt_lib_module_t *self)
 {
   dt_lib_metadata_t *d = self->data;
-  for(unsigned int row = 0; row < d->num_grid_rows; row++)
-  {
-    GtkWidget *cell = gtk_grid_get_child_at(GTK_GRID(d->grid), 1, row);
-    GtkTextView *textview = g_object_get_data(G_OBJECT(cell), "textview");
-    gchar *text_orig = g_object_get_data(G_OBJECT(textview), "text_orig");
-    g_free(text_orig);
-    g_object_set_data(G_OBJECT(textview), "text_orig", NULL);
-  }
+
+  // text_orig and row_value carry destroy notifies; the widgets free them
+  // on finalization, freeing them here by hand would double-free
 
   g_list_free_full(d->setting_names, g_free);
   g_list_free(d->last_act_on);
