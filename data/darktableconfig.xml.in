@@ -2307,7 +2307,7 @@
   <dtconfig>
     <name>plugins/lighttable/metadata/windowheight</name>
     <type>int</type>
-    <default>0</default>
+    <default>1000</default>
     <shortdescription>height of the metadata editor panel</shortdescription>
     <longdescription>maximum height the metadata editor panel will grow to before scrolling; set by dragging its handle or shift+alt+scroll</longdescription>
   </dtconfig>
