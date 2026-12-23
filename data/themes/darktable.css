@@ -1912,6 +1912,12 @@ progressbar progress
   margin-top: 0.35em;
 }
 
+/* breathing room between a group header's buttons and the first member row */
+.dt-metadata-group-buttons
+{
+  margin-bottom: 0.35em;
+}
+
 
 /*---------------------
   - Set color pickers -
