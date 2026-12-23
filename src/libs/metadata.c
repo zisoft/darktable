@@ -19,7 +19,6 @@
 #include "common/iptc_reference.h"
 #include "common/collection.h"
 #include "common/darktable.h"
-#include "common/gdk_event_utils.h"
 #include "common/debug.h"
 #include "control/signal.h"
 #include "dtgtk/button.h"
@@ -51,10 +50,6 @@ typedef struct dt_lib_metadata_t
   GHashTable *metadata_texts;
   GHashTable *metadata_counts;
   GtkWidget *grid, *button_box, *apply_button, *cancel_button, *delete_button;
-  GtkWidget *panel_sw;
-  gint panel_cap_none;
-  gboolean panel_drag;
-  int panel_drag_y, panel_drag_h;
   GtkWidget *dialog;
   GtkListStore *liststore;
   GtkTreeView *tree_view;
@@ -1464,86 +1459,6 @@ void set_preferences(GMenu *menu, GActionGroup *action_group, dt_lib_module_t *s
   g_menu_append(menu, _("preferences..."), "presets.preferences");
 }
 
-#define METADATA_HEIGHT_KEY "plugins/lighttable/metadata/windowheight"
-
-static void _apply_panel_cap(dt_lib_module_t *self)
-{
-  dt_lib_metadata_t *d = (dt_lib_metadata_t *)self->data;
-  const int height = dt_conf_get_int(METADATA_HEIGHT_KEY);
-  // the property accepts any positive gint; 0 caps at zero height and
-  // collapses the panel, so "no cap" means the property's own default
-  gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(d->panel_sw),
-                                             height > 0 ? height
-                                                         : d->panel_cap_none);
-}
-
-static gboolean _panel_handle_scroll(GtkWidget *widget, GdkEventScroll *event,
-                                     gpointer user_data)
-{
-  dt_lib_module_t *self = (dt_lib_module_t *)user_data;
-
-  if(!dt_modifier_is(dt_gdk_event_get_state(event), GDK_SHIFT_MASK | GDK_MOD1_MASK))
-    return FALSE;
-
-  int delta_y = 0;
-  if(!dt_gui_get_scroll_unit_delta((const GdkEvent *)event, &delta_y)) return FALSE;
-
-  dt_lib_metadata_t *d = (dt_lib_metadata_t *)self->data;
-  const int step = DT_PIXEL_APPLY_DPI(16);
-  int height = dt_conf_get_int(METADATA_HEIGHT_KEY);
-  if(height <= 0)
-    height = gtk_widget_get_allocated_height(d->panel_sw);
-  height += delta_y * step;
-  if(height < DT_PIXEL_APPLY_DPI(60)) height = DT_PIXEL_APPLY_DPI(60);
-  dt_conf_set_int(METADATA_HEIGHT_KEY, height);
-  _apply_panel_cap(self);
-  return TRUE;
-}
-
-static gboolean _panel_handle_press(GtkWidget *widget, GdkEventButton *event,
-                                    gpointer user_data)
-{
-  if(event->button != 1) return FALSE;
-
-  dt_lib_module_t *self = (dt_lib_module_t *)user_data;
-  dt_lib_metadata_t *d = (dt_lib_metadata_t *)self->data;
-
-  d->panel_drag = TRUE;
-  d->panel_drag_y = event->y_root;
-  const int height = dt_conf_get_int(METADATA_HEIGHT_KEY);
-  d->panel_drag_h = height > 0 ? height
-                               : gtk_widget_get_allocated_height(d->panel_sw);
-  gtk_grab_add(widget);
-  return TRUE;
-}
-
-static gboolean _panel_handle_motion(GtkWidget *widget, GdkEventMotion *event,
-                                     gpointer user_data)
-{
-  dt_lib_module_t *self = (dt_lib_module_t *)user_data;
-  dt_lib_metadata_t *d = (dt_lib_metadata_t *)self->data;
-
-  if(!d->panel_drag) return FALSE;
-
-  int height = d->panel_drag_h + (int)(event->y_root - d->panel_drag_y);
-  if(height < DT_PIXEL_APPLY_DPI(60)) height = DT_PIXEL_APPLY_DPI(60);
-  dt_conf_set_int(METADATA_HEIGHT_KEY, height);
-  _apply_panel_cap(self);
-  return TRUE;
-}
-
-static gboolean _panel_handle_release(GtkWidget *widget, GdkEventButton *event,
-                                      gpointer user_data)
-{
-  dt_lib_module_t *self = (dt_lib_module_t *)user_data;
-  dt_lib_metadata_t *d = (dt_lib_metadata_t *)self->data;
-
-  if(!d->panel_drag) return FALSE;
-  d->panel_drag = FALSE;
-  gtk_grab_remove(widget);
-  return TRUE;
-}
-
 void gui_init(dt_lib_module_t *self)
 {
   dt_lib_metadata_t *d = calloc(1, sizeof(dt_lib_metadata_t));
@@ -1564,35 +1479,12 @@ void gui_init(dt_lib_module_t *self)
   d->cancel_button = dt_action_button_new(self, N_("cancel"), _cancel_button_clicked, self,
                                          _("ignore changed metadata"), 0, 0);
   d->button_box = dt_gui_hbox(d->apply_button, d->cancel_button);
-  // the panel grows with its rows up to a user-set cap, then scrolls. the
-  // cap is a maximum content height, never a minimum size request: a
-  // request the dock cannot honour makes the box renegotiate on every
-  // allocation and the panel jitters
-  d->panel_sw = gtk_scrolled_window_new(NULL, NULL);
-  gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(d->panel_sw),
-                                 GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
-  gtk_scrolled_window_set_propagate_natural_height(
-      GTK_SCROLLED_WINDOW(d->panel_sw), TRUE);
-  gtk_widget_set_vexpand(d->panel_sw, TRUE);
-  gtk_container_add(GTK_CONTAINER(d->panel_sw), grid);
-  d->panel_cap_none = gtk_scrolled_window_get_max_content_height(
-      GTK_SCROLLED_WINDOW(d->panel_sw));
-  GtkWidget *handle = gtk_event_box_new();
-  gtk_widget_set_size_request(handle, -1, DT_PIXEL_APPLY_DPI(6));
-  gtk_style_context_add_class(gtk_widget_get_style_context(handle),
-                              "dt-metadata-resize-handle");
-  gtk_widget_set_tooltip_text(handle,
-                              _("drag to change height\n"
-                                "shift+alt+scroll to change height"));
-  gtk_widget_add_events(handle,
-                        GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK
-                          | GDK_POINTER_MOTION_MASK | GDK_SCROLL_MASK);
-  g_signal_connect(handle, "scroll-event", G_CALLBACK(_panel_handle_scroll), self);
-  g_signal_connect(handle, "button-press-event", G_CALLBACK(_panel_handle_press), self);
-  g_signal_connect(handle, "motion-notify-event", G_CALLBACK(_panel_handle_motion), self);
-  g_signal_connect(handle, "button-release-event", G_CALLBACK(_panel_handle_release), self);
-  self->widget = dt_gui_vbox(d->panel_sw, handle, d->button_box);
-  _apply_panel_cap(self);
+  // the grid grows with its rows until the user sets a height with the
+  // drag handle or shift+alt+scroll, then scrolls; same mechanism and
+  // conf pattern as the collection module's view
+  self->widget = dt_gui_vbox(
+      dt_ui_resize_wrap(grid, 200, "plugins/lighttable/metadata/windowheight"),
+      d->button_box);
   _fill_grid(self);
 
   /* lets signup for mouse over image change signals */

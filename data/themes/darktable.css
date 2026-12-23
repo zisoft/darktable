@@ -1912,14 +1912,6 @@ progressbar progress
   margin-top: 0.35em;
 }
 
-/* drag handle below the metadata panel: sets the height cap */
-.dt-metadata-resize-handle
-{
-  min-height: 0.4em;
-  background-color: alpha(@section_label, 0.6);
-  margin: 0.05em 0;
-}
-
 
 /*---------------------
   - Set color pickers -
