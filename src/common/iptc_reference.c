@@ -314,13 +314,28 @@ gboolean dt_ipmd_tag_lookup(const char *tagname, dt_ipmd_tag_info_t *info)
   }
   else
   {
-    const char *ipmdid = g_hash_table_lookup(ipmd_tags_table, prop_local);
-    if(!ipmdid)
+    // a plain property: match by XMPid local name first, because the exiv2
+    // property name need not equal the ExifTool prefix-less name the tag
+    // table is keyed by (dc:creator is "creator" there, "Creator" here);
+    // fall back to the ExifTool table
+    GHashTableIter iter;
+    gpointer key = NULL, value = NULL;
+
+    g_hash_table_iter_init(&iter, (GHashTable *)ipmd_top_table);
+    while(g_hash_table_iter_next(&iter, &key, &value))
     {
-      g_free(prop_and_type);
-      return FALSE;
+      const dt_ipmd_data_t *top = (const dt_ipmd_data_t *)value;
+      if(g_strcmp0(_ipmd_local_name(top->xmpid), prop_local) == 0)
+      {
+        info->top = top;
+        break;
+      }
     }
-    info->top = dt_iptc_reference_top(ipmdid);
+    if(!info->top)
+    {
+      const char *ipmdid = g_hash_table_lookup(ipmd_tags_table, prop_local);
+      if(ipmdid) info->top = dt_iptc_reference_top(ipmdid);
+    }
   }
 
   g_free(prop_and_type);

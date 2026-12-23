@@ -6026,30 +6026,46 @@ static void _set_xmp_exif_geotag(Exiv2::XmpData &xmpData,
   }
 }
 
-// set one metadata value in xmpData. struct members of Bag-format
-// properties (multi-occurrence IPTC structs like LocationCreated) are
-// written as indexed members of a synthesized Bag: the XMP SDK rejects
-// indexed keys unless the container datum exists, so an empty container
-// is created first. occurrence is the 1-based position of this value
-// among the image's values for the same definition; ignored for
-// everything but Bag members.
+// set one metadata value in xmpData. values of multi-occurrence
+// properties are written as indexed slots of the bag the property is:
+// for struct members (LocationCreated & friends) the indexed member
+// path, for plain multi tops (dc:creator, dc:subject, model age) the
+// indexed top-level slot. the XMP SDK rejects indexed keys unless the
+// container datum exists, so an empty container is created first.
+// occurrence is the 1-based position of this value among the image's
+// values for the same definition; ignored for single-occurrence
+// properties.
 static void _xmp_set_metadata_value(Exiv2::XmpData &xmpData,
                                     const char *tagname,
                                     const char *value,
                                     const int occurrence)
 {
-  if(occurrence > 0 && strchr(tagname, '/'))
+  if(occurrence > 0)
   {
     dt_ipmd_tag_info_t info;
-    if(dt_ipmd_tag_lookup(tagname, &info) && info.member && info.top
+    if(dt_ipmd_tag_lookup(tagname, &info) && info.top
        && g_strcmp0(info.top->propoccurrence, "multi") == 0)
     {
       const char *const slash = strchr(tagname, '/');
-      const std::string container(tagname, slash - tagname);
-      xmpData[container] = "";
       char indexed[1024];
-      g_snprintf(indexed, sizeof(indexed), "%.*s[%d]/%s",
-                 (int)(slash - tagname), tagname, occurrence, slash + 1);
+      if(info.member && slash)
+      {
+        const std::string container(tagname, slash - tagname);
+        xmpData[container] = "";
+        g_snprintf(indexed, sizeof(indexed), "%.*s[%d]/%s",
+                   (int)(slash - tagname), tagname, occurrence, slash + 1);
+      }
+      else if(!slash)
+      {
+        xmpData[tagname] = "";
+        g_snprintf(indexed, sizeof(indexed), "%s[%d]", tagname, occurrence);
+      }
+      else
+      {
+        // member path without a resolved member: not ours to index
+        xmpData[tagname] = value;
+        return;
+      }
       xmpData[indexed] = value;
       return;
     }
