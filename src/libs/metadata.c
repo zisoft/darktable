@@ -64,6 +64,8 @@ typedef struct dt_lib_metadata_t
 
 static void _write_metadata(dt_lib_module_t *self);
 static void _rebuild_rows(dt_lib_module_t *self);
+static void _plain_remove_clicked(GtkButton *button, dt_lib_module_t *self);
+static void _plain_add_clicked(GtkButton *button, dt_lib_module_t *self);
 static int _struct_header_row(dt_lib_metadata_t *d, const char *header_name,
                               const char *family, int row, GList *members,
                               int instance, gboolean can_remove,
@@ -813,7 +815,22 @@ static GtkTextView *_add_grid_row(dt_metadata_t *metadata, int row,
   gtk_widget_set_halign(label, GTK_ALIGN_FILL);
   gtk_widget_set_valign(label, GTK_ALIGN_START);
   GtkWidget *labelev = gtk_event_box_new();
-  gtk_widget_set_tooltip_text(labelev, _("double-click to reset"));
+  // the IPTC reference carries a help text, requirement and format per
+  // property; append what the tag has when it is a known IPTC one
+  GString *tip = g_string_new(_("double-click to reset"));
+  dt_ipmd_tag_info_t ipmd;
+  if(dt_ipmd_tag_lookup(metadata->tagname, &ipmd))
+  {
+    const dt_ipmd_data_t *src = ipmd.member ? ipmd.member : ipmd.top;
+    if(src)
+    {
+      if(src->helptext) g_string_append_printf(tip, "\n\n%s", src->helptext);
+      if(src->isrequired && g_strcmp0(src->isrequired, "0") != 0) g_string_append(tip, _("\nrequired"));
+      if(g_strcmp0(src->datatype, "number") == 0) g_string_append(tip, _("\nnumeric value expected"));
+    }
+  }
+  gtk_widget_set_tooltip_text(labelev, tip->str);
+  g_string_free(tip, TRUE);
   gtk_widget_add_events(labelev, GDK_BUTTON_PRESS_MASK);
   gtk_container_add(GTK_CONTAINER(labelev), label);
   g_object_set_data(G_OBJECT(labelev), "label", label);
@@ -1118,6 +1135,108 @@ static int _struct_header_row(dt_lib_metadata_t *d,
   return row + 1;
 }
 
+// whether a plain (non-struct) tag may hold several stored values: the IPTC
+// reference marks the multi-occurrence tops; unknown tags stay single-valued
+static gboolean _tag_is_multi(const char *tagname)
+{
+  dt_ipmd_tag_info_t info = { 0 };
+  return dt_ipmd_tag_lookup(tagname, &info) && info.top
+      && g_strcmp0(info.top->propoccurrence, "multi") == 0;
+}
+
+// +/− on the value rows of a plain multi-occurrence tag. the base row
+// carries only +, so the last remaining value can never be removed, only
+// its text cleared; − on an occurrence row goes through the same removal
+// path the struct groups use
+static void _add_plain_group_buttons(dt_lib_module_t *self, int row,
+                                     const dt_metadata_t *metadata,
+                                     const int occurrence)
+{
+  dt_lib_metadata_t *d = (dt_lib_metadata_t *)self->data;
+  GtkWidget *btnbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
+  gtk_style_context_add_class(gtk_widget_get_style_context(btnbox),
+                              "dt-metadata-group-buttons");
+  GtkWidget *btn;
+  if(occurrence == 0)
+  {
+    btn = gtk_button_new_with_label("+");
+    gtk_widget_set_tooltip_text(btn, _("append another value of this tag"));
+    g_object_set_data(G_OBJECT(btn), "add_key", GINT_TO_POINTER(metadata->key));
+    g_signal_connect(btn, "clicked", G_CALLBACK(_plain_add_clicked), self);
+  }
+  else
+  {
+    btn = gtk_button_new_with_label("\xe2\x88\x92");
+    gtk_widget_set_tooltip_text(btn, _("remove this value"));
+    g_object_set_data(G_OBJECT(btn), "rem_key", GINT_TO_POINTER(metadata->key));
+    g_object_set_data(G_OBJECT(btn), "rem_occurrence",
+                      GINT_TO_POINTER(occurrence));
+    g_signal_connect(btn, "clicked", G_CALLBACK(_plain_remove_clicked), self);
+  }
+  gtk_box_pack_start(GTK_BOX(btnbox), btn, FALSE, FALSE, 0);
+  gtk_widget_show_all(btnbox);
+  gtk_grid_attach(GTK_GRID(d->grid), btnbox, 2, row, 1, 1);
+}
+
+static void _plain_remove_clicked(GtkButton *button, dt_lib_module_t *self)
+{
+  dt_lib_metadata_t *d = (dt_lib_metadata_t *)self->data;
+  const int key = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button), "rem_key"));
+  const int occurrence =
+      GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button), "rem_occurrence"));
+
+  for(unsigned int row = 0; row < d->num_grid_rows; row++)
+  {
+    GtkWidget *cell = gtk_grid_get_child_at(GTK_GRID(d->grid), 1, row);
+    if(!cell) continue;
+    GtkTextView *tv = g_object_get_data(G_OBJECT(cell), "textview");
+    if(!tv) continue;
+    if(GPOINTER_TO_INT(g_object_get_data(G_OBJECT(tv), "key")) != key) continue;
+    if(GPOINTER_TO_INT(g_object_get_data(G_OBJECT(tv), "occurrence"))
+       != occurrence)
+      continue;
+    _remove_value_row(tv, self);
+    gtk_widget_set_sensitive(GTK_WIDGET(button), FALSE);
+    break;
+  }
+
+  _update_layout(self);
+  _update_apply_button(self);
+}
+
+// + appends an empty occurrence row after the tag's last value row; the
+// writer pairs the rows in grid order, so appending keeps the positions
+static void _plain_add_clicked(GtkButton *button, dt_lib_module_t *self)
+{
+  dt_lib_metadata_t *d = (dt_lib_metadata_t *)self->data;
+  dt_metadata_t *metadata = dt_metadata_get_metadata_by_keyid(
+      GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button), "add_key")));
+  if(!metadata) return;
+
+  int family_end = -1;
+  int count = 0;
+  for(unsigned int row = 0; row < d->num_grid_rows; row++)
+  {
+    GtkWidget *cell = gtk_grid_get_child_at(GTK_GRID(d->grid), 1, row);
+    if(!cell) continue;
+    GtkTextView *tv = g_object_get_data(G_OBJECT(cell), "textview");
+    if(!tv) continue;
+    if(GPOINTER_TO_INT(g_object_get_data(G_OBJECT(tv), "key"))
+       != metadata->key)
+      continue;
+    family_end = (int)row;
+    count++;
+  }
+  if(family_end < 0) return;
+
+  family_end++;
+  GtkTextView *tv = _add_grid_row(metadata, family_end, count, self);
+  g_object_set_data(G_OBJECT(tv), "occurrence", GINT_TO_POINTER(count));
+  _fill_one_textview(tv, count, NULL, FALSE);
+  _add_plain_group_buttons(self, family_end, metadata, count);
+  _update_layout(self);
+}
+
 // emits every grid row. plain keys keep one row each, plus one row per further
 // stored value on a single-image selection. multi-occurrence struct families
 // become instance-major: one header plus one row per member per instance, so
@@ -1146,16 +1265,25 @@ static void _emit_metadata_rows(dt_lib_module_t *self)
       const GList *texts = g_hash_table_lookup(
           d->metadata_texts, GINT_TO_POINTER(metadata->key));
 
+      const gboolean multi =
+          d->act_on_count == 1 && _tag_is_multi(metadata->tagname);
+      const int base_row = row;
       GtkTextView *tv = _add_grid_row(metadata, row++, 0, self);
+      g_object_set_data(G_OBJECT(tv), "occurrence", GINT_TO_POINTER(0));
       _fill_one_textview(tv, count, texts ? texts->data : NULL, texts != NULL);
+      if(multi) _add_plain_group_buttons(self, base_row, metadata, 0);
 
       if(d->act_on_count == 1 && texts && texts->next)
       {
         int occurrence = 1;
         for(const GList *t = texts->next; t; t = t->next, occurrence++)
         {
+          const int extra_row = row;
           GtkTextView *extra = _add_grid_row(metadata, row++, occurrence, self);
+          g_object_set_data(G_OBJECT(extra), "occurrence",
+                            GINT_TO_POINTER(occurrence));
           _fill_one_textview(extra, count, (const char *)t->data, TRUE);
+          if(multi) _add_plain_group_buttons(self, extra_row, metadata, occurrence);
         }
       }
       iter = iter->next;
