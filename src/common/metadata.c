@@ -310,6 +310,8 @@ void dt_metadata_init()
 typedef struct dt_undo_metadata_t
 {
   dt_imgid_t imgid;
+  int action;
+  GList *keys;       // distinct keys the incoming list replaces
   GList *before;      // list of key/value before
   GList *after;       // list of key/value after
 } dt_undo_metadata_t;
@@ -466,10 +468,97 @@ static void _bulk_add_metadata(gchar *metadata_list)
   }
 }
 
-static void _pop_undo_execute(const dt_imgid_t imgid, GList *before, GList *after)
+typedef enum dt_tag_actions_t
 {
-  gchar *tobe_removed_list = _get_tb_removed_metadata_string_values(imgid, before, after);
-  gchar *tobe_added_list = _get_tb_added_metadata_string_values(imgid, before, after);
+  DT_MA_SET = 0,
+  DT_MA_ADD,
+  DT_MA_REMOVE,
+  DT_MA_APPEND
+} dt_tag_actions_t;
+
+static void _pop_undo_execute(const dt_imgid_t imgid, GList *before, GList *after,
+                              const int action, GList *keys)
+{
+  gchar *tobe_removed_list = NULL;
+  gchar *tobe_added_list = NULL;
+
+  if(action == DT_MA_SET)
+  {
+    // positional replace: the row order inside a key is its pairing with
+    // the sibling members, so every touched key's rows are deleted and the
+    // wanted pairs inserted in list order. the surplus/added diff cannot
+    // express that: it deletes the lowest rowids and appends the new value
+    // last, sliding an edited value into another position whenever the key
+    // held duplicates - the groups then appear swapped after an apply
+    GString *removed = g_string_new(NULL);
+    GHashTable *seen = g_hash_table_new(g_str_hash, g_str_equal);
+    for(GList *b = before; b && b->next; b = b->next->next)
+    {
+      const char *key = (const char *)b->data;
+      if(!g_hash_table_add(seen, (gpointer)key)) continue;
+      g_string_append_printf(removed, "%s(key = %s)",
+                             removed->len > 0 ? " OR " : "", key);
+    }
+    g_hash_table_destroy(seen);
+
+    GString *added = g_string_new(NULL);
+    for(GList *a = after; a && a->next; a = a->next->next)
+    {
+      const char *value = (const char *)a->next->data;
+      if(!value[0]) continue; // an empty value wipes its key; insert nothing
+      char *escaped = sqlite3_mprintf("%q", value);
+      g_string_append_printf(added, "%s(%d, %s, '%s')",
+                             added->len > 0 ? "," : "", imgid, (const char *)a->data,
+                             escaped);
+      sqlite3_free(escaped);
+    }
+
+    tobe_removed_list = removed->len ? g_string_free(removed, FALSE)
+                                     : g_string_free(removed, TRUE);
+    tobe_added_list = added->len ? g_string_free(added, FALSE)
+                                 : g_string_free(added, TRUE);
+  }
+  else if(action == DT_MA_ADD && keys)
+  {
+    // the incoming keys are replaced wholesale, and the row order inside a
+    // key is its pairing with the sibling members: delete their rows and
+    // insert the wanted pairs in list order. the surplus/added diff cannot
+    // do that: it deletes the lowest rowids and appends the new value last,
+    // sliding an edited value into another position whenever the key held
+    // duplicates - the groups then appear swapped after an apply
+    GString *removed = g_string_new(NULL);
+    for(const GList *k = keys; k; k = k->next)
+      g_string_append_printf(removed, "%s(key = %s)",
+                             removed->len > 0 ? " OR " : "", (const char *)k->data);
+
+    GHashTable *wanted = g_hash_table_new(g_str_hash, g_str_equal);
+    for(const GList *k = keys; k; k = k->next)
+      g_hash_table_add(wanted, k->data);
+
+    GString *added = g_string_new(NULL);
+    for(GList *a = after; a && a->next; a = a->next->next)
+    {
+      const char *value = (const char *)a->next->data;
+      if(!g_hash_table_contains(wanted, a->data)) continue;
+      if(!value[0]) continue; // an empty value wipes its key; insert nothing
+      char *escaped = sqlite3_mprintf("%q", value);
+      g_string_append_printf(added, "%s(%d, %s, '%s')",
+                             added->len > 0 ? "," : "", imgid, (const char *)a->data,
+                             escaped);
+      sqlite3_free(escaped);
+    }
+    g_hash_table_destroy(wanted);
+
+    tobe_removed_list = removed->len ? g_string_free(removed, FALSE)
+                                     : g_string_free(removed, TRUE);
+    tobe_added_list = added->len ? g_string_free(added, FALSE)
+                                 : g_string_free(added, TRUE);
+  }
+  else
+  {
+    tobe_removed_list = _get_tb_removed_metadata_string_values(imgid, before, after);
+    tobe_added_list = _get_tb_added_metadata_string_values(imgid, before, after);
+  }
 
   _bulk_remove_metadata(imgid, tobe_removed_list);
   _bulk_add_metadata(tobe_added_list);
@@ -492,7 +581,8 @@ static void _pop_undo(gpointer user_data,
 
       GList *before = (action == DT_ACTION_UNDO) ? undometadata->after : undometadata->before;
       GList *after = (action == DT_ACTION_UNDO) ? undometadata->before : undometadata->after;
-      _pop_undo_execute(undometadata->imgid, before, after);
+      _pop_undo_execute(undometadata->imgid, before, after, undometadata->action,
+                        undometadata->keys);
       *imgs = g_list_prepend(*imgs, GINT_TO_POINTER(undometadata->imgid));
     }
 
@@ -526,6 +616,7 @@ GList *dt_metadata_get_list_id(const dt_imgid_t imgid)
 static void _undo_metadata_free(gpointer data)
 {
   dt_undo_metadata_t *metadata = (dt_undo_metadata_t *)data;
+  g_list_free_full(metadata->keys, g_free);
   g_list_free_full(metadata->before, g_free);
   g_list_free_full(metadata->after, g_free);
   g_free(metadata);
@@ -772,14 +863,6 @@ static void _metadata_remove_metadata_from_list(GList **list,
   }
 }
 
-typedef enum dt_tag_actions_t
-{
-  DT_MA_SET = 0,
-  DT_MA_ADD,
-  DT_MA_REMOVE,
-  DT_MA_APPEND
-} dt_tag_actions_t;
-
 static void _metadata_execute(const GList *imgs,
                               const GList *metadata,
                               GList **undo,
@@ -792,6 +875,8 @@ static void _metadata_execute(const GList *imgs,
 
     dt_undo_metadata_t *undometadata = malloc(sizeof(dt_undo_metadata_t));
     undometadata->imgid = imgid;
+    undometadata->action = action;
+    undometadata->keys = NULL;
     undometadata->before = dt_metadata_get_list_id(imgid);
     switch(action)
     {
@@ -828,7 +913,23 @@ static void _metadata_execute(const GList *imgs,
         break;
     }
 
-    _pop_undo_execute(imgid, undometadata->before, undometadata->after);
+    if(action == DT_MA_SET || action == DT_MA_ADD)
+    {
+      // the keys the incoming list replaces; the apply deletes their rows
+      // wholesale and reinserts the wanted pairs in order
+      GHashTable *seen = g_hash_table_new(g_str_hash, g_str_equal);
+      for(const GList *m = metadata; m && m->next; m = m->next->next)
+      {
+        const char *key = (const char *)m->data;
+        if(g_hash_table_contains(seen, key)) continue;
+        g_hash_table_add(seen, (gpointer)key);
+        undometadata->keys = g_list_append(undometadata->keys, g_strdup(key));
+      }
+      g_hash_table_destroy(seen);
+    }
+
+    _pop_undo_execute(imgid, undometadata->before, undometadata->after, action,
+                      undometadata->keys);
 
     if(undo_on)
       *undo = g_list_append(*undo, undometadata);
