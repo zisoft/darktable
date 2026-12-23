@@ -696,22 +696,31 @@ static bool _exif_read_xmp_tag(Exiv2::XmpData &xmpData,
 // imports one xmp datum's text into the metadata database, dropping the
 // lang=/charset= prefix exiv2 prints into the string representation; idx
 // picks one item of a bag or seq, -1 takes the whole datum
-static void _xmp_value_import(dt_image_t *img, const char *tagname,
-                              const Exiv2::XmpData::iterator &pos,
-                              const int idx)
+static char *_xmp_value_clean(const char *text)
 {
-  char *value = strdup(idx >= 0 ? pos->toString(idx).c_str()
-                                : pos->toString().c_str());
-  char *adr = value;
+  char *adr = strdup(text);
+  char *value = adr;
 
-  // Skip any lang="" or charset=xxx
+  // Skip any lang="" or charset=xxx; the returned pointer is a fresh
+  // allocation, not an interior one, so callers may free it
   while(!strncmp(value, "lang=", 5) || !strncmp(value, "charset=", 8))
   {
     while(*value != ' ' && *value) value++;
     while(*value == ' ') value++;
   }
-  dt_metadata_set_import(img->id, tagname, value);
+  char *stripped = g_strdup(value);
   free(adr);
+  return stripped;
+}
+
+static void _xmp_value_import(dt_image_t *img, const char *tagname,
+                              const Exiv2::XmpData::iterator &pos,
+                              const int idx)
+{
+  char *value = _xmp_value_clean(idx >= 0 ? pos->toString(idx).c_str()
+                                          : pos->toString().c_str());
+  dt_metadata_set_import(img->id, tagname, value);
+  free(value);
 }
 
 
@@ -768,13 +777,20 @@ static bool _exif_decode_xmp_data(dt_image_t *img,
         const char *slash = strchr(metadata->tagname, '/');
         if(!slash) continue;
         const std::string family(metadata->tagname, slash - metadata->tagname);
+        GList *values = NULL;
         for(int n = 1;; n++)
         {
           const std::string index_key
               = family + "[" + std::to_string(n) + "]" + slash;
           if(!FIND_XMP_TAG(index_key)) break;
-          _xmp_value_import(img, metadata->tagname, pos, -1);
+          values = g_list_append(values, _xmp_value_clean(pos->toString().c_str()));
         }
+        // a source without items for this member leaves the stored values
+        // alone: replacing with an empty list would wipe values another
+        // source contributed
+        if(values)
+          dt_metadata_set_import_values(img->id, metadata->tagname, values);
+        g_list_free_full(values, g_free);
       }
       dt_pthread_mutex_unlock(&darktable.metadata_threadsafe);
     }

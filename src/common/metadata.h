@@ -117,6 +117,11 @@ void dt_metadata_set_import_lock(const dt_imgid_t imgid, const char *key, const 
 
 /** Set imported metadata for a specific image */
 void dt_metadata_set_import(const dt_imgid_t imgid, const char *key, const char *value);
+// imports one source's values for a struct member key as the key's complete
+// stored list, replacing what is stored for that key
+void dt_metadata_set_import_values(const dt_imgid_t imgid,
+                                   const char *key,
+                                   const GList *values);
 
 /** Set metadata (named keys) for a specific image, or all selected for id == -1. */
 /** list is a set of key, value */
