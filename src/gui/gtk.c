@@ -6797,6 +6797,18 @@ static gboolean _resize_wrap_draw(GtkWidget *w,
 
   if(height > content_height) height = content_height;
 
+  // an unset or collapsed stored height means "natural height", not "one
+  // pixel": forcing the window below its content grew a vertical scrollbar
+  // on every row that held a value. The content height queried here is
+  // measured at whatever width the first draw happens to have, so it is
+  // not a substitute either; with no stored size the request is lifted and
+  // the natural layout takes over
+  if(height < increment)
+  {
+    gtk_widget_set_size_request(sw, -1, -1);
+    return FALSE;
+  }
+
   height += increment - 1;
   height -= height % increment;
 
