@@ -1144,38 +1144,108 @@ static gboolean _tag_is_multi(const char *tagname)
       && g_strcmp0(info.top->propoccurrence, "multi") == 0;
 }
 
-// +/− on the value rows of a plain multi-occurrence tag. the base row
-// carries only +, so the last remaining value can never be removed, only
-// its text cleared; − on an occurrence row goes through the same removal
-// path the struct groups use
-static void _add_plain_group_buttons(dt_lib_module_t *self, int row,
-                                     const dt_metadata_t *metadata,
-                                     const int occurrence)
+// +/− on the value rows of a plain multi-occurrence tag ride in the entry
+// column next to their row instead of in a grid column of their own: a
+// third column reserves its width on every row of the panel, including the
+// single-valued tags that never get a button. the first row never carries
+// −, so the key always keeps at least one row; its text can be cleared to
+// empty the stored value. the last row of the family carries +, so the new
+// row appears right below the button that spawns it
+static GtkWidget *_plain_value_cell(dt_lib_module_t *self, const int row)
 {
   dt_lib_metadata_t *d = (dt_lib_metadata_t *)self->data;
+  GtkWidget *cell = gtk_grid_get_child_at(GTK_GRID(d->grid), 1, row);
+  if(!cell || g_object_get_data(G_OBJECT(cell), "wrapped"))
+    return cell;
+
+  GtkWidget *hbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
+  g_object_set_data(G_OBJECT(hbox), "wrapped", GINT_TO_POINTER(TRUE));
+  // the row lookups read the textview and key off the entry column's child;
+  // the wrapper carries them so they keep working unchanged
+  g_object_set_data(G_OBJECT(hbox), "textview",
+                    g_object_get_data(G_OBJECT(cell), "textview"));
+  g_object_set_data(G_OBJECT(hbox), "key",
+                    g_object_get_data(G_OBJECT(cell), "key"));
+  // the grid's remove destroys the child when it holds the only live
+  // reference, so the widget is ref-held across the move into the wrapper
+  g_object_ref(cell);
+  gtk_container_remove(GTK_CONTAINER(d->grid), cell);
+  gtk_grid_attach(GTK_GRID(d->grid), hbox, 1, row, 1, 1);
+  dt_gui_box_add(hbox, cell);
+  gtk_widget_set_hexpand(cell, TRUE);
+  gtk_widget_show(hbox);
+  g_object_unref(cell);
+  return hbox;
+}
+
+static void _set_row_buttons(dt_lib_module_t *self, const int row,
+                             const dt_metadata_t *metadata,
+                             const int occurrence, const gboolean with_plus)
+{
+  GtkWidget *cell = _plain_value_cell(self, row);
+  if(!cell) return;
+
+  GtkWidget *old = g_object_get_data(G_OBJECT(cell), "btnbox");
+  if(old) gtk_widget_destroy(old);
+
   GtkWidget *btnbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
   gtk_style_context_add_class(gtk_widget_get_style_context(btnbox),
                               "dt-metadata-group-buttons");
-  GtkWidget *btn;
-  if(occurrence == 0)
+  if(occurrence > 0)
   {
-    btn = gtk_button_new_with_label("+");
-    gtk_widget_set_tooltip_text(btn, _("append another value of this tag"));
-    g_object_set_data(G_OBJECT(btn), "add_key", GINT_TO_POINTER(metadata->key));
-    g_signal_connect(btn, "clicked", G_CALLBACK(_plain_add_clicked), self);
-  }
-  else
-  {
-    btn = gtk_button_new_with_label("\xe2\x88\x92");
+    GtkWidget *btn = gtk_button_new_with_label("\xe2\x88\x92");
     gtk_widget_set_tooltip_text(btn, _("remove this value"));
     g_object_set_data(G_OBJECT(btn), "rem_key", GINT_TO_POINTER(metadata->key));
     g_object_set_data(G_OBJECT(btn), "rem_occurrence",
                       GINT_TO_POINTER(occurrence));
     g_signal_connect(btn, "clicked", G_CALLBACK(_plain_remove_clicked), self);
+    dt_gui_box_add(btnbox, btn);
   }
-  gtk_box_pack_start(GTK_BOX(btnbox), btn, FALSE, FALSE, 0);
+  if(with_plus)
+  {
+    GtkWidget *btn = gtk_button_new_with_label("+");
+    gtk_widget_set_tooltip_text(btn, _("append another value of this tag"));
+    g_object_set_data(G_OBJECT(btn), "add_key", GINT_TO_POINTER(metadata->key));
+    g_signal_connect(btn, "clicked", G_CALLBACK(_plain_add_clicked), self);
+    dt_gui_box_add(btnbox, btn);
+  }
+  gtk_widget_set_halign(btnbox, GTK_ALIGN_END);
+  gtk_widget_set_valign(btnbox, GTK_ALIGN_CENTER);
+  g_object_set_data(G_OBJECT(cell), "btnbox", btnbox);
+  dt_gui_box_add(cell, btnbox);
   gtk_widget_show_all(btnbox);
-  gtk_grid_attach(GTK_GRID(d->grid), btnbox, 2, row, 1, 1);
+}
+
+// places the buttons of a plain tag's value rows: every occurrence row gets
+// −, the family's last row additionally gets +
+static void _refresh_plain_family_buttons(dt_lib_module_t *self, const int key)
+{
+  dt_lib_metadata_t *d = (dt_lib_metadata_t *)self->data;
+  dt_metadata_t *metadata = dt_metadata_get_metadata_by_keyid(key);
+  if(!metadata) return;
+
+  int rows[128];
+  int n = 0;
+  for(unsigned int row = 0; row < d->num_grid_rows && n < 128; row++)
+  {
+    GtkWidget *cell = gtk_grid_get_child_at(GTK_GRID(d->grid), 1, row);
+    if(!cell) continue;
+    GtkTextView *tv = g_object_get_data(G_OBJECT(cell), "textview");
+    if(!tv) continue;
+    if(GPOINTER_TO_INT(g_object_get_data(G_OBJECT(tv), "key")) != key) continue;
+    rows[n++] = (int)row;
+  }
+
+  for(int i = 0; i < n; i++)
+  {
+    GtkWidget *cell = gtk_grid_get_child_at(GTK_GRID(d->grid), 1, rows[i]);
+    if(!cell) continue;
+    GtkTextView *tv = g_object_get_data(G_OBJECT(cell), "textview");
+    if(!tv) continue;
+    const int occurrence =
+        GPOINTER_TO_INT(g_object_get_data(G_OBJECT(tv), "occurrence"));
+    _set_row_buttons(self, rows[i], metadata, occurrence, i == n - 1);
+  }
 }
 
 static void _plain_remove_clicked(GtkButton *button, dt_lib_module_t *self)
@@ -1196,10 +1266,10 @@ static void _plain_remove_clicked(GtkButton *button, dt_lib_module_t *self)
        != occurrence)
       continue;
     _remove_value_row(tv, self);
-    gtk_widget_set_sensitive(GTK_WIDGET(button), FALSE);
     break;
   }
 
+  _refresh_plain_family_buttons(self, key);
   _update_layout(self);
   _update_apply_button(self);
 }
@@ -1233,8 +1303,9 @@ static void _plain_add_clicked(GtkButton *button, dt_lib_module_t *self)
   GtkTextView *tv = _add_grid_row(metadata, family_end, count, self);
   g_object_set_data(G_OBJECT(tv), "occurrence", GINT_TO_POINTER(count));
   _fill_one_textview(tv, count, NULL, FALSE);
-  _add_plain_group_buttons(self, family_end, metadata, count);
+  _refresh_plain_family_buttons(self, metadata->key);
   _update_layout(self);
+  gtk_widget_grab_focus(GTK_WIDGET(tv));
 }
 
 // emits every grid row. plain keys keep one row each, plus one row per further
@@ -1267,25 +1338,22 @@ static void _emit_metadata_rows(dt_lib_module_t *self)
 
       const gboolean multi =
           d->act_on_count == 1 && _tag_is_multi(metadata->tagname);
-      const int base_row = row;
       GtkTextView *tv = _add_grid_row(metadata, row++, 0, self);
       g_object_set_data(G_OBJECT(tv), "occurrence", GINT_TO_POINTER(0));
       _fill_one_textview(tv, count, texts ? texts->data : NULL, texts != NULL);
-      if(multi) _add_plain_group_buttons(self, base_row, metadata, 0);
 
       if(d->act_on_count == 1 && texts && texts->next)
       {
         int occurrence = 1;
         for(const GList *t = texts->next; t; t = t->next, occurrence++)
         {
-          const int extra_row = row;
           GtkTextView *extra = _add_grid_row(metadata, row++, occurrence, self);
           g_object_set_data(G_OBJECT(extra), "occurrence",
                             GINT_TO_POINTER(occurrence));
           _fill_one_textview(extra, count, (const char *)t->data, TRUE);
-          if(multi) _add_plain_group_buttons(self, extra_row, metadata, occurrence);
         }
       }
+      if(multi) _refresh_plain_family_buttons(self, metadata->key);
       iter = iter->next;
       continue;
     }
