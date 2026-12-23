@@ -338,11 +338,16 @@ static int _list_count_pair(const GList *pairs, const char *key, const char *val
   return n;
 }
 
-static gchar *_get_tb_removed_metadata_string_values(GList *before, GList *after)
+static gchar *_get_tb_removed_metadata_string_values(const dt_imgid_t imgid,
+                                                     GList *before,
+                                                     GList *after)
 {
   // an OR-chain of predicates; an empty value is always removed. identical
   // stored rows cannot be addressed by value, so a surplus of stored copies
-  // over wanted copies is deleted by rowid, lowest first
+  // over wanted copies is deleted by rowid, lowest first. the rowid search
+  // must stay scoped to this image: other images routinely store the same
+  // key/value pairs, and an unscoped pick would delete another image's row
+  // or match nothing at all here
   GString *expr = g_string_new(NULL);
   GHashTable *emitted = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
   for(GList *b = before; b && b->next; b = g_list_next(b->next))
@@ -369,8 +374,10 @@ static gchar *_get_tb_removed_metadata_string_values(GList *before, GList *after
       char *escaped = sqlite3_mprintf("%q", value);
       g_string_append_printf(expr,
                              "%s(key = %s AND rowid IN (SELECT rowid FROM main.meta_data"
-                             " WHERE key = %s AND value = '%s' ORDER BY rowid LIMIT %d))",
-                             expr->len > 0 ? " OR " : "", key, key, escaped, surplus);
+                             " WHERE id = %d AND key = %s AND value = '%s'"
+                             " ORDER BY rowid LIMIT %d))",
+                             expr->len > 0 ? " OR " : "", key, imgid, key, escaped,
+                             surplus);
       sqlite3_free(escaped);
     }
     else
@@ -461,7 +468,7 @@ static void _bulk_add_metadata(gchar *metadata_list)
 
 static void _pop_undo_execute(const dt_imgid_t imgid, GList *before, GList *after)
 {
-  gchar *tobe_removed_list = _get_tb_removed_metadata_string_values(before, after);
+  gchar *tobe_removed_list = _get_tb_removed_metadata_string_values(imgid, before, after);
   gchar *tobe_added_list = _get_tb_added_metadata_string_values(imgid, before, after);
 
   _bulk_remove_metadata(imgid, tobe_removed_list);
