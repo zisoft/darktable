@@ -64,6 +64,7 @@ using namespace std;
 #include "common/dng_opcode.h"
 #include "common/image_cache.h"
 #include "common/exif.h"
+#include "common/iptc_reference.h"
 #include "common/matrices.h"
 #include "common/metadata.h"
 #include "common/ratings.h"
@@ -526,22 +527,60 @@ static bool _xmp_key_matches_tag(const std::string &key,
 // to append them twice. This should work because dt first reads all
 // known keys.
 //
+// For struct members this image has values for, the whole property
+// family goes too: `Xmp.ns.Struct`, `Xmp.ns.Struct[n]` and
+// `Xmp.ns.Struct[n]/member`. darktable rewrites such properties from
+// the database, and the XMP SDK refuses to encode a property carrying
+// both indexed (Bag-decoded) and plain entries at once. Properties
+// without values for this image stay untouched, so Bag data from other
+// tools survives an incidental write.
+//
 // Exiv2::XmpData is vector-backed, so erasing one element at a time
 // (the previous implementation) is O(n) per erase due to the shift of
 // all following elements -- for a history stack with many entries (and
 // therefore many array elements per key, e.g. history_params[1..N])
 // that makes this function O(n^2). Instead, do a single pass and copy
 // over only the entries we want to keep.
-static void _remove_known_keys(Exiv2::XmpData &xmp)
+static void _remove_known_keys(Exiv2::XmpData &xmp, const dt_imgid_t imgid)
 {
+  // the definition keys this image has values for
+  GHashTable *valued_keys = g_hash_table_new(g_direct_hash, g_direct_equal);
+  sqlite3_stmt *stmt = NULL;
+  DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
+                              "SELECT key FROM main.meta_data WHERE id = ?1",
+                              -1, &stmt, NULL);
+  DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, imgid);
+  while(sqlite3_step(stmt) == SQLITE_ROW)
+    g_hash_table_add(valued_keys, GINT_TO_POINTER(sqlite3_column_int(stmt, 0)));
+  sqlite3_finalize(stmt);
+
   std::vector<std::string> metadata_tags;
+  std::vector<std::string> family_prefixes;
   dt_pthread_mutex_lock(&darktable.metadata_threadsafe);
   for(GList *iter = dt_metadata_get_list(); iter; iter = iter->next)
   {
     const dt_metadata_t *metadata = (dt_metadata_t *)iter->data;
     metadata_tags.emplace_back(metadata->tagname);
+
+    // the part of a struct member tag in front of the `/`: its property
+    const char *slash = strchr(metadata->tagname, '/');
+    if(slash && g_hash_table_contains(valued_keys, GINT_TO_POINTER(metadata->key)))
+    {
+      const std::string prefix(metadata->tagname, slash - metadata->tagname);
+      bool duplicate = false;
+      for(const std::string &p : family_prefixes)
+      {
+        if(p == prefix)
+        {
+          duplicate = true;
+          break;
+        }
+      }
+      if(!duplicate) family_prefixes.emplace_back(prefix);
+    }
   }
   dt_pthread_mutex_unlock(&darktable.metadata_threadsafe);
+  g_hash_table_destroy(valued_keys);
 
   const bool use_packet = xmp.usePacket();
   const std::string packet = xmp.xmpPacket();
@@ -558,6 +597,11 @@ static void _remove_known_keys(Exiv2::XmpData &xmp)
     {
       if(known) break;
       known = _xmp_key_matches_tag(key, tag.c_str(), tag.size());
+    }
+    for(const std::string &prefix : family_prefixes)
+    {
+      if(known) break;
+      known = _xmp_key_matches_tag(key, prefix.c_str(), prefix.size());
     }
 
     if(!known) filtered.add(*pos);
@@ -5940,31 +5984,80 @@ static void _set_xmp_exif_geotag(Exiv2::XmpData &xmpData,
   }
 }
 
+// set one metadata value in xmpData. struct members of Bag-format
+// properties (multi-occurrence IPTC structs like LocationCreated) are
+// written as indexed members of a synthesized Bag: the XMP SDK rejects
+// indexed keys unless the container datum exists, so an empty container
+// is created first. occurrence is the 1-based position of this value
+// among the image's values for the same definition; ignored for
+// everything but Bag members.
+static void _xmp_set_metadata_value(Exiv2::XmpData &xmpData,
+                                    const char *tagname,
+                                    const char *value,
+                                    const int occurrence)
+{
+  if(occurrence > 0 && strchr(tagname, '/'))
+  {
+    dt_ipmd_tag_info_t info;
+    if(dt_ipmd_tag_lookup(tagname, &info) && info.member && info.top
+       && g_strcmp0(info.top->propoccurrence, "multi") == 0)
+    {
+      const char *const slash = strchr(tagname, '/');
+      const std::string container(tagname, slash - tagname);
+      xmpData[container] = "";
+      char indexed[1024];
+      g_snprintf(indexed, sizeof(indexed), "%.*s[%d]/%s",
+                 (int)(slash - tagname), tagname, occurrence, slash + 1);
+      xmpData[indexed] = value;
+      return;
+    }
+  }
+  xmpData[tagname] = value;
+}
+
 static void _set_xmp_dt_metadata(Exiv2::XmpData &xmpData,
                                  const dt_imgid_t imgid,
                                  const gboolean export_flag)
 {
+  // the Bag-vs-plain decision below consults the IPTC reference; the table
+  // loads once and is cached, and the tag dialog is not the only consumer
+  dt_iptc_reference_ensure_loaded();
+
   sqlite3_stmt *stmt;
-  // Metadata
+  // Metadata; grouped by definition in insertion order, so repeated values
+  // for one definition can be counted (see _xmp_set_metadata_value)
   DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db),
-                              "SELECT key, value FROM main.meta_data WHERE id = ?1",
+                              "SELECT key, value FROM main.meta_data WHERE id = ?1"
+                              " ORDER BY key, rowid",
                               -1, &stmt, NULL);
   DT_DEBUG_SQLITE3_BIND_INT(stmt, 1, imgid);
 
   dt_pthread_mutex_lock(&darktable.metadata_threadsafe);
+  // rows arrive grouped by definition; occurrence counts each definition's
+  // values in insertion order
+  int prev_keyid = -1;
+  int occurrence = 0;
   while(sqlite3_step(stmt) == SQLITE_ROW)
   {
     int keyid = sqlite3_column_int(stmt, 0);
+    if(keyid != prev_keyid)
+    {
+      prev_keyid = keyid;
+      occurrence = 0;
+    }
+    occurrence++;
+
     const dt_metadata_t *metadata = dt_metadata_get_metadata_by_keyid(keyid);
     if(metadata && g_str_has_prefix(metadata->tagname, "Xmp."))
     {
+      const char *const value = (const char *)sqlite3_column_text(stmt, 1);
       try
       {
         if(export_flag
           && !metadata->internal)
         {
           if(metadata->visible && !metadata->priv)
-            xmpData[metadata->tagname] = sqlite3_column_text(stmt, 1);
+            _xmp_set_metadata_value(xmpData, metadata->tagname, value, occurrence);
           else
           {
             Exiv2::XmpData::iterator pos = xmpData.findKey(Exiv2::XmpKey(metadata->tagname));
@@ -5972,7 +6065,7 @@ static void _set_xmp_dt_metadata(Exiv2::XmpData &xmpData,
           }
         }
         else
-          xmpData[metadata->tagname] = sqlite3_column_text(stmt, 1);
+          _xmp_set_metadata_value(xmpData, metadata->tagname, value, occurrence);
       }
       catch(const Exiv2::AnyError &e)
       {
@@ -6306,7 +6399,7 @@ char *dt_exif_xmp_read_string(const dt_imgid_t imgid)
       Exiv2::XmpParser::decode(xmpData, xmpPacket);
       // Because XmpSeq or XmpBag are added to the list, we first have to
       // remove these so that we don't end up with a string of duplicates.
-      _remove_known_keys(xmpData);
+      _remove_known_keys(xmpData, imgid);
     }
 
     // nNw add whatever we have in the sidecar XMP. This overwrites
@@ -6332,7 +6425,7 @@ char *dt_exif_xmp_read_string(const dt_imgid_t imgid)
         xmpData.add(*it);
     }
 
-    _remove_known_keys(xmpData); // is this needed?
+    _remove_known_keys(xmpData, imgid); // is this needed?
 
     // Last but not least, attach what we have in DB to the XMP. In theory that should be
     // the same as what we just copied over from the sidecar file, but you never know ...
@@ -6700,7 +6793,7 @@ gboolean dt_exif_xmp_attach_export(const dt_imgid_t imgid,
         xmpData.add(*it);
     }
 
-    _remove_known_keys(xmpData); // is this needed?
+    _remove_known_keys(xmpData, imgid); // is this needed?
 
     {
       // We also want to make sure to not have some tags that might
@@ -6987,7 +7080,7 @@ gboolean dt_exif_xmp_write(const dt_imgid_t imgid,
 
       // Because XmpSeq or XmpBag are added to the list, we first have to
       // remove these so that we don't end up with a string of duplicates.
-      _remove_known_keys(xmpData);
+      _remove_known_keys(xmpData, imgid);
     }
 
     // Initialize xmp data:
