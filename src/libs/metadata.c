@@ -1141,15 +1141,6 @@ static int _struct_header_row(dt_lib_metadata_t *d,
   return row + 1;
 }
 
-// whether a plain (non-struct) tag may hold several stored values: the IPTC
-// reference marks the multi-occurrence tops; unknown tags stay single-valued
-static gboolean _tag_is_multi(const char *tagname)
-{
-  dt_ipmd_tag_info_t info = { 0 };
-  return dt_ipmd_tag_lookup(tagname, &info) && info.top
-      && g_strcmp0(info.top->propoccurrence, "multi") == 0;
-}
-
 // +/− on the value rows of a plain multi-occurrence tag ride in the entry
 // column next to their row instead of in a grid column of their own: a
 // third column reserves its width on every row of the panel, including the
@@ -1321,168 +1312,89 @@ static void _plain_add_clicked(GtkButton *button, dt_lib_module_t *self)
 // family would tear its groups apart. the definitions are therefore walked
 // with each family's members gathered at the position of its first member,
 // in their display order inside the family; the shared list keeps the
-// user's true order for the preferences dialog
-static GPtrArray *_gathered_definitions(void)
-{
-  GHashTable *blocks = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
-  GPtrArray *block_order = g_ptr_array_new();
-  for(GList *i = dt_metadata_get_list(); i; i = i->next)
-  {
-    dt_metadata_t *md = i->data;
-    const char *slash = strchr(md->tagname, '/');
-    char *fam = slash ? g_strndup(md->tagname, slash - md->tagname)
-                      : g_strdup(md->tagname);
-    GPtrArray *members = g_hash_table_lookup(blocks, fam);
-    if(!members)
-    {
-      members = g_ptr_array_new();
-      g_hash_table_replace(blocks, g_strdup(fam), members);
-      g_ptr_array_add(block_order, members);
-    }
-    g_ptr_array_add(members, md);
-    g_free(fam);
-  }
-
-  GPtrArray *out = g_ptr_array_new();
-  for(guint b = 0; b < block_order->len; b++)
-  {
-    GPtrArray *members = block_order->pdata[b];
-    for(guint m = 0; m < members->len; m++)
-      g_ptr_array_add(out, members->pdata[m]);
-    g_ptr_array_free(members, TRUE);
-  }
-  g_ptr_array_free(block_order, TRUE);
-  g_hash_table_destroy(blocks);
-  return out;
-}
-
-// become instance-major: one header plus one row per member per instance, so
-// a group reads as a record, members are the columns and the instances the
-// rows. shared by both fill paths
 static void _emit_metadata_rows(dt_lib_module_t *self)
 {
   dt_lib_metadata_t *d = (dt_lib_metadata_t *)self->data;
 
   int row = 0;
   dt_pthread_mutex_lock(&darktable.metadata_threadsafe);
-  GPtrArray *defs = _gathered_definitions();
-  for(guint k = 0; k < defs->len;)
+
+  gchar *images = dt_act_on_get_query(FALSE);
+  GList *counts = images ? dt_metadata_get_counts(images) : NULL;
+  g_free(images);
+  GList *plan = dt_metadata_plan(counts, d->act_on_count, NULL);
+  g_list_free_full(counts, dt_metadata_count_free);
+
+  GPtrArray *rows = g_ptr_array_new();
+  for(GList *p = plan; p; p = p->next) g_ptr_array_add(rows, p->data);
+
+  // occurrence counters per key: the plan repeats a plain multi tag's rows
+  // and the rows carry their occurrence for the textview bookkeeping
+  GHashTable *occurrences = g_hash_table_new(NULL, NULL);
+
+  for(guint i = 0; i < rows->len;)
   {
-    dt_metadata_t *metadata = defs->pdata[k];
-    if(metadata->internal)
+    dt_metadata_plan_row_t *r = rows->pdata[i];
+
+    if(r->kind == DT_MD_PLAN_FAMILY)
     {
-      k++;
-      continue;
-    }
-
-    const char *slash = strchr(metadata->tagname, '/');
-    if(!slash)
-    {
-      const int count = GPOINTER_TO_INT(g_hash_table_lookup(
-          d->metadata_counts, GINT_TO_POINTER(metadata->key)));
-      const GList *texts = g_hash_table_lookup(
-          d->metadata_texts, GINT_TO_POINTER(metadata->key));
-
-      const gboolean multi =
-          d->act_on_count == 1 && _tag_is_multi(metadata->tagname);
-      GtkTextView *tv = _add_grid_row(metadata, row++, 0, self);
-      g_object_set_data(G_OBJECT(tv), "occurrence", GINT_TO_POINTER(0));
-      _fill_one_textview(tv, count, texts ? texts->data : NULL, texts != NULL);
-
-      if(d->act_on_count == 1 && texts && texts->next)
+      // the member rows that follow belong to this instance
+      GList *members = NULL;
+      GList *member_rows = NULL;
+      guint j = i + 1;
+      for(; j < rows->len; j++)
       {
-        int occurrence = 1;
-        for(const GList *t = texts->next; t; t = t->next, occurrence++)
-        {
-          GtkTextView *extra = _add_grid_row(metadata, row++, occurrence, self);
-          g_object_set_data(G_OBJECT(extra), "occurrence",
-                            GINT_TO_POINTER(occurrence));
-          _fill_one_textview(extra, count, (const char *)t->data, TRUE);
-        }
+        dt_metadata_plan_row_t *m = rows->pdata[j];
+        if(m->kind != DT_MD_PLAN_MEMBER) break;
+        members = g_list_append(members, (gpointer)m->def);
+        member_rows = g_list_append(member_rows, m);
       }
-      if(multi) _refresh_plain_family_buttons(self, metadata->key);
-      k++;
-      continue;
-    }
 
-    // the contiguous run of one family: its members are the record's columns
-    GList *members = NULL;
-    int instances = 1;
-    guint k2 = k;
-    for(; k2 < defs->len;)
-    {
-      dt_metadata_t *member = defs->pdata[k2];
-      if(member->internal)
+      const gboolean with_buttons = r->multi && d->act_on_count == 1;
+      row = _struct_header_row(d, r->name, r->family, row,
+                               with_buttons ? members : NULL, r->instance,
+                               with_buttons, self);
+
+      for(const GList *mr = member_rows; mr; mr = mr->next)
       {
-        k2++;
-        continue;
-      }
-      const char *s = strchr(member->tagname, '/');
-      if(!s || strncmp(member->tagname, metadata->tagname,
-                       slash - metadata->tagname) != 0)
-        break;
-      members = g_list_append(members, member);
-      if(d->act_on_count == 1)
-      {
-        const GList *texts = g_hash_table_lookup(
-            d->metadata_texts, GINT_TO_POINTER(member->key));
-        const int len = g_list_length((GList *)texts);
-        if(len > instances) instances = len;
-      }
-      k2++;
-    }
-
-    dt_ipmd_tag_info_t info = { 0 };
-    gboolean multi = FALSE;
-    if(dt_iptc_reference_ensure_loaded()
-       && dt_ipmd_tag_lookup(metadata->tagname, &info)
-       && info.top)
-      multi = g_strcmp0(info.top->propoccurrence, "multi") == 0;
-
-    const char *header_name = metadata->tagname;
-    if(info.top && info.top->name) header_name = info.top->name;
-    char *family = g_strndup(metadata->tagname, slash - metadata->tagname);
-
-    for(int instance = 0; instance < instances; instance++)
-    {
-      gboolean has_value = FALSE;
-      for(const GList *m = members; m && !has_value; m = m->next)
-        has_value = g_list_nth((GList *)g_hash_table_lookup(
-            d->metadata_texts, GINT_TO_POINTER(((dt_metadata_t *)m->data)->key)),
-            instance) != NULL;
-
-      const gboolean with_buttons = multi && d->act_on_count == 1;
-      row = _struct_header_row(d, header_name, family, row,
-                               with_buttons ? members : NULL,
-                               instance, with_buttons, self);
-
-      for(const GList *m = members; m; m = m->next)
-      {
-        const dt_metadata_t *member = m->data;
-        const int count = GPOINTER_TO_INT(g_hash_table_lookup(
-            d->metadata_counts, GINT_TO_POINTER(member->key)));
-        const GList *texts = g_hash_table_lookup(
-            d->metadata_texts, GINT_TO_POINTER(member->key));
-        const GList *node = g_list_nth((GList *)texts, instance);
-        GtkTextView *tv = _add_grid_row((dt_metadata_t *)member, row++,
-                                        instance, self);
-        _fill_one_textview(tv, count, node ? (const char *)node->data : NULL,
-                           node != NULL);
+        dt_metadata_plan_row_t *planrow = mr->data;
+        GtkTextView *tv = _add_grid_row((dt_metadata_t *)planrow->def, row++,
+                                        planrow->instance, self);
+        _fill_one_textview(tv, planrow->count, planrow->value, planrow->has_value);
         g_object_set_data(G_OBJECT(tv), "instance",
-                          GINT_TO_POINTER(instance));
+                          GINT_TO_POINTER(planrow->instance));
       }
+
+      g_list_free(members);
+      g_list_free(member_rows);
+      i = j;
+      continue;
     }
 
-    g_list_free(members);
-    g_free(family);
+    if(r->kind == DT_MD_PLAN_MEMBER)
+    {
+      // the plan keeps members under their header; nothing to do alone
+      i++;
+      continue;
+    }
 
-    k = k2;
+    const int occurrence =
+        GPOINTER_TO_INT(g_hash_table_lookup(occurrences, GINT_TO_POINTER(r->key)));
+    g_hash_table_replace(occurrences, GINT_TO_POINTER(r->key),
+                         GINT_TO_POINTER(occurrence + 1));
+
+    GtkTextView *tv = _add_grid_row((dt_metadata_t *)r->def, row++, 0, self);
+    g_object_set_data(G_OBJECT(tv), "occurrence", GINT_TO_POINTER(occurrence));
+    _fill_one_textview(tv, r->count, r->value, r->has_value);
+    if(r->multi && d->act_on_count == 1) _refresh_plain_family_buttons(self, r->key);
+    i++;
   }
-  g_ptr_array_free(defs, TRUE);
-  dt_pthread_mutex_unlock(&darktable.metadata_threadsafe);
-}
 
-static void _rebuild_rows(dt_lib_module_t *self)
+  g_hash_table_destroy(occurrences);
+  g_list_free_full(plan, dt_metadata_plan_free);
+  g_ptr_array_free(rows, TRUE);
+  dt_pthread_mutex_unlock(&darktable.metadata_threadsafe);
+}static void _rebuild_rows(dt_lib_module_t *self)
 {
   dt_lib_metadata_t *d = (dt_lib_metadata_t *)self->data;
 

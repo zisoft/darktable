@@ -20,6 +20,7 @@
 #include "common/debug.h"
 #include "common/collection.h"
 #include "common/database.h"
+#include "common/iptc_reference.h"
 #include "common/undo.h"
 #include "common/grouping.h"
 #include "control/conf.h"
@@ -1160,6 +1161,236 @@ void dt_metadata_count_free(gpointer data)
   dt_metadata_count_t *c = data;
   g_free(c->value);
   g_free(c);
+}
+
+static GPtrArray *_gathered_definitions(void)
+{
+  GHashTable *blocks = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+  GPtrArray *block_order = g_ptr_array_new();
+  for(GList *i = dt_metadata_get_list(); i; i = i->next)
+  {
+    dt_metadata_t *md = i->data;
+    const char *slash = strchr(md->tagname, '/');
+    char *fam = slash ? g_strndup(md->tagname, slash - md->tagname)
+                      : g_strdup(md->tagname);
+    GPtrArray *members = g_hash_table_lookup(blocks, fam);
+    if(!members)
+    {
+      members = g_ptr_array_new();
+      g_hash_table_replace(blocks, g_strdup(fam), members);
+      g_ptr_array_add(block_order, members);
+    }
+    g_ptr_array_add(members, md);
+    g_free(fam);
+  }
+
+  GPtrArray *out = g_ptr_array_new();
+  for(guint b = 0; b < block_order->len; b++)
+  {
+    GPtrArray *members = block_order->pdata[b];
+    for(guint m = 0; m < members->len; m++)
+      g_ptr_array_add(out, members->pdata[m]);
+    g_ptr_array_free(members, TRUE);
+  }
+  g_ptr_array_free(block_order, TRUE);
+  g_hash_table_destroy(blocks);
+  return out;
+}
+
+// whether a plain (non-struct) tag may hold several stored values: the IPTC
+// reference marks the multi-occurrence tops; unknown tags stay single-valued
+static gboolean _plan_tag_is_multi(const char *tagname)
+{
+  dt_ipmd_tag_info_t info = { 0 };
+  return dt_ipmd_tag_lookup(tagname, &info) && info.top
+      && g_strcmp0(info.top->propoccurrence, "multi") == 0;
+}
+
+static GList *_plan_append(GList *rows, const dt_metadata_plan_kind_t kind,
+                           dt_metadata_t *def, const char *value,
+                           const gboolean has_value, const int count,
+                           const int instance, const gboolean multi)
+{
+  dt_metadata_plan_row_t *r = g_malloc0(sizeof(dt_metadata_plan_row_t));
+  r->kind = kind;
+  r->key = def->key;
+  r->def = def;
+  r->name = g_strdup(def->name);
+  if(has_value && value)
+  {
+    r->value = g_strdup(value);
+    r->has_value = TRUE;
+  }
+  r->count = count;
+  r->instance = instance;
+  r->multi = multi;
+  return g_list_append(rows, r);
+}
+
+static GList *_plan_append_header(GList *rows, const char *name, const char *family,
+                                  const int instance, const gboolean multi)
+{
+  dt_metadata_plan_row_t *r = g_malloc0(sizeof(dt_metadata_plan_row_t));
+  r->kind = DT_MD_PLAN_FAMILY;
+  r->name = g_strdup(name);
+  r->family = g_strdup(family);
+  r->instance = instance;
+  r->multi = multi;
+  return g_list_append(rows, r);
+}
+
+static void _plan_free_texts(gpointer key, gpointer value, gpointer user_data)
+{
+  (void)key;
+  (void)user_data;
+  g_list_free_full((GList *)value, g_free);
+}
+
+GList *dt_metadata_plan(const GList *counts, const int imgs_count,
+                        GHashTable *visible_keys)
+{
+  // the multi-occurrence flags below come from the IPTC reference; the old
+  // editor paths ensured it lazily per branch, the plan needs it upfront
+  dt_iptc_reference_ensure_loaded();
+
+  // the value lists and occurrence counts of the acting images, exactly as
+  // the editor's gui_update builds them, so both panels pair Bag items the
+  // same way
+  GHashTable *texts = g_hash_table_new(NULL, NULL);
+  GHashTable *occurrences = g_hash_table_new(NULL, NULL);
+
+  for(const GList *it = counts; it; it = it->next)
+  {
+    const dt_metadata_count_t *c = it->data;
+    GList *list = g_hash_table_lookup(texts, GINT_TO_POINTER(c->key));
+    // append, not prepend: the query orders values by first insertion, and
+    // that is the order the xmp writer pairs Bag items in
+    for(uint32_t rep = 0; rep < c->count; rep++)
+      list = g_list_append(list, g_strdup(c->value));
+    g_hash_table_replace(texts, GINT_TO_POINTER(c->key), list);
+    g_hash_table_replace(occurrences, GINT_TO_POINTER(c->key),
+                         GINT_TO_POINTER((c->count >= (uint32_t)imgs_count) ? 2 : 1));
+  }
+
+  GList *rows = NULL;
+  GPtrArray *defs = _gathered_definitions();
+
+  for(guint k = 0; k < defs->len;)
+  {
+    dt_metadata_t *md = defs->pdata[k];
+    if(md->internal)
+    {
+      k++;
+      continue;
+    }
+
+    const char *slash = strchr(md->tagname, '/');
+    if(!slash)
+    {
+      if(!visible_keys || g_hash_table_contains(visible_keys, GINT_TO_POINTER(md->key)))
+      {
+        const GList *list = g_hash_table_lookup(texts, GINT_TO_POINTER(md->key));
+        const int count =
+            GPOINTER_TO_INT(g_hash_table_lookup(occurrences, GINT_TO_POINTER(md->key)));
+        const gboolean multi = _plan_tag_is_multi(md->tagname);
+
+        rows = _plan_append(rows, DT_MD_PLAN_TAG, md, list ? (const char *)list->data
+                                                            : NULL,
+                            list != NULL, count, 0, multi);
+        // the repeated rows only make sense for one image; a selection shows
+        // one row per tag, like the editor does
+        if(imgs_count == 1 && list && list->next)
+          for(const GList *t = list->next; t; t = t->next)
+            rows = _plan_append(rows, DT_MD_PLAN_TAG, md, (const char *)t->data, TRUE,
+                                count, 0, multi);
+      }
+      k++;
+      continue;
+    }
+
+    // the contiguous run of one family: its members are the record's columns
+    GList *members = NULL;
+    int instances = 1;
+    guint k2 = k;
+    for(; k2 < defs->len;)
+    {
+      dt_metadata_t *member = defs->pdata[k2];
+      if(member->internal)
+      {
+        k2++;
+        continue;
+      }
+      const char *s = strchr(member->tagname, '/');
+      if(!s || strncmp(member->tagname, md->tagname, slash - md->tagname) != 0) break;
+
+      if(!visible_keys || g_hash_table_contains(visible_keys, GINT_TO_POINTER(member->key)))
+      {
+        members = g_list_append(members, (gpointer)member);
+        if(imgs_count == 1)
+        {
+          const GList *t = g_hash_table_lookup(texts, GINT_TO_POINTER(member->key));
+          const int len = g_list_length((GList *)t);
+          if(len > instances) instances = len;
+        }
+      }
+      k2++;
+    }
+
+    if(members)
+    {
+      dt_ipmd_tag_info_t info = { 0 };
+      gboolean multi = FALSE;
+      char *header_name = g_strdup(((dt_metadata_t *)members->data)->tagname);
+      if(dt_ipmd_tag_lookup(md->tagname, &info) && info.top)
+      {
+        if(info.top->name)
+        {
+          g_free(header_name);
+          header_name = g_strdup(info.top->name);
+        }
+        multi = g_strcmp0(info.top->propoccurrence, "multi") == 0;
+      }
+      char *family = g_strndup(md->tagname, slash - md->tagname);
+
+      for(int instance = 0; instance < instances; instance++)
+      {
+        rows = _plan_append_header(rows, header_name, family, instance, multi);
+
+        for(const GList *m = members; m; m = m->next)
+        {
+          dt_metadata_t *member = (dt_metadata_t *)m->data;
+          const GList *t = g_hash_table_lookup(texts, GINT_TO_POINTER(member->key));
+          const GList *node = g_list_nth((GList *)t, instance);
+          const int count =
+              GPOINTER_TO_INT(g_hash_table_lookup(occurrences, GINT_TO_POINTER(member->key)));
+          rows = _plan_append(rows, DT_MD_PLAN_MEMBER, member,
+                              node ? (const char *)node->data : NULL, node != NULL,
+                              count, instance, FALSE);
+        }
+      }
+
+      g_list_free(members);
+      g_free(header_name);
+      g_free(family);
+    }
+
+    k = k2;
+  }
+
+  g_ptr_array_free(defs, TRUE);
+  g_hash_table_foreach(texts, _plan_free_texts, NULL);
+  g_hash_table_destroy(texts);
+  g_hash_table_destroy(occurrences);
+  return rows;
+}
+
+void dt_metadata_plan_free(gpointer data)
+{
+  dt_metadata_plan_row_t *r = data;
+  g_free(r->name);
+  g_free(r->value);
+  g_free(r->family);
+  g_free(r);
 }
 
 GList *dt_metadata_get_versions(const dt_filmid_t film_id, const char *filename)
