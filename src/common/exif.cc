@@ -694,11 +694,14 @@ static bool _exif_read_xmp_tag(Exiv2::XmpData &xmpData,
 #define FIND_XMP_TAG(key) _exif_read_xmp_tag(xmpData, &pos, key)
 
 // imports one xmp datum's text into the metadata database, dropping the
-// lang=/charset= prefix exiv2 prints into the string representation
+// lang=/charset= prefix exiv2 prints into the string representation; idx
+// picks one item of a bag or seq, -1 takes the whole datum
 static void _xmp_value_import(dt_image_t *img, const char *tagname,
-                              const Exiv2::XmpData::iterator &pos)
+                              const Exiv2::XmpData::iterator &pos,
+                              const int idx)
 {
-  char *value = strdup(pos->toString().c_str());
+  char *value = strdup(idx >= 0 ? pos->toString(idx).c_str()
+                                : pos->toString().c_str());
   char *adr = value;
 
   // Skip any lang="" or charset=xxx
@@ -743,7 +746,19 @@ static bool _exif_decode_xmp_data(dt_image_t *img,
         dt_metadata_t *metadata = (dt_metadata_t *)iter->data;
         if(FIND_XMP_TAG(metadata->tagname))
         {
-          _xmp_value_import(img, metadata->tagname, pos);
+          // a bag or seq holds one value per item: importing the joined
+          // string representation would collapse "Mario, hugo, heinz" into
+          // a single row and write the collapse back into the sidecar
+          const Exiv2::TypeId type = pos->typeId();
+          if(type == Exiv2::xmpSeq || type == Exiv2::xmpBag)
+          {
+            for(size_t i = 0; i < pos->count(); i++)
+              _xmp_value_import(img, metadata->tagname, pos, (int)i);
+          }
+          else
+          {
+            _xmp_value_import(img, metadata->tagname, pos, -1);
+          }
           continue;
         }
 
@@ -758,7 +773,7 @@ static bool _exif_decode_xmp_data(dt_image_t *img,
           const std::string index_key
               = family + "[" + std::to_string(n) + "]" + slash;
           if(!FIND_XMP_TAG(index_key)) break;
-          _xmp_value_import(img, metadata->tagname, pos);
+          _xmp_value_import(img, metadata->tagname, pos, -1);
         }
       }
       dt_pthread_mutex_unlock(&darktable.metadata_threadsafe);

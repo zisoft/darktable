@@ -430,6 +430,7 @@ static gchar *_get_tb_added_metadata_string_values(const dt_imgid_t imgid,
 
 static void _bulk_remove_metadata(const dt_imgid_t imgid, const gchar *metadata_list)
 {
+
   if(dt_is_valid_imgid(imgid) && metadata_list)
   {
     sqlite3_stmt *stmt;
@@ -768,7 +769,8 @@ typedef enum dt_tag_actions_t
 {
   DT_MA_SET = 0,
   DT_MA_ADD,
-  DT_MA_REMOVE
+  DT_MA_REMOVE,
+  DT_MA_APPEND
 } dt_tag_actions_t;
 
 static void _metadata_execute(const GList *imgs,
@@ -792,6 +794,23 @@ static void _metadata_execute(const GList *imgs,
       case DT_MA_ADD:
         undometadata->after = g_list_copy_deep(undometadata->before, (GCopyFunc)g_strdup, NULL);
         _metadata_add_metadata_to_list(&undometadata->after, metadata);
+        break;
+      case DT_MA_APPEND:
+        // unlike DT_MA_ADD this keeps the stored values of a key: an import
+        // delivers one pair per bag item and must not let item n wipe item
+        // n-1. a pair already stored is skipped, so re-reading the same xmp
+        // does not accumulate copies
+        undometadata->after = g_list_copy_deep(undometadata->before, (GCopyFunc)g_strdup, NULL);
+        for(const GList *m = metadata; m && m->next; m = m->next->next)
+        {
+          if(_list_count_pair(undometadata->after, (const char *)m->data,
+                              (const char *)m->next->data))
+            continue;
+          undometadata->after = g_list_append(undometadata->after,
+                                              g_strdup((const char *)m->data));
+          undometadata->after = g_list_append(undometadata->after,
+                                              g_strdup((const char *)m->next->data));
+        }
         break;
       case DT_MA_REMOVE:
         undometadata->after = g_list_copy_deep(undometadata->before, (GCopyFunc)g_strdup, NULL);
@@ -887,7 +906,7 @@ void dt_metadata_set_import(const dt_imgid_t imgid, const char *key, const char 
         metadata = g_list_append(metadata, (gpointer)ckey);
         metadata = g_list_append(metadata, (gpointer)cvalue);
 
-        _metadata_execute(imgs, metadata, &undo, FALSE, DT_MA_ADD);
+        _metadata_execute(imgs, metadata, &undo, FALSE, DT_MA_APPEND);
 
         g_list_free_full(metadata, g_free);
         g_list_free(imgs);
