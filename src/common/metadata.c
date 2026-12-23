@@ -922,6 +922,59 @@ void dt_metadata_set_import(const dt_imgid_t imgid, const char *key, const char 
   }
 }
 
+// imports one source's values for a struct member key as the key's complete
+// stored list. the per-value append import cannot express that across passes:
+// a second pass over the same file piles copies onto the first pass's copies.
+// replacement converges - whatever passes run, the stored list ends up the
+// source's list, and identical values across bag items keep their positional
+// multiplicity
+void dt_metadata_set_import_values(const dt_imgid_t imgid,
+                                   const char *key,
+                                   const GList *values)
+{
+  if(!key || !values || !dt_is_valid_imgid(imgid)) return;
+
+  const dt_metadata_t *md = dt_metadata_get_metadata_by_tagname(key);
+  if(!md) return;
+
+  gboolean imported = (dt_image_get_xmp_mode() != DT_WRITE_XMP_NEVER);
+  if(!imported && !md->internal)
+  {
+    const gchar *name = dt_metadata_get_tag_subkey(md->tagname);
+    char *setting = g_strdup_printf("plugins/lighttable/metadata/%s_flag", name);
+    imported = dt_conf_get_int(setting) & DT_METADATA_FLAG_IMPORTED;
+    g_free(setting);
+  }
+  if(!imported) return;
+
+  GList *imgs = g_list_prepend(NULL, GINT_TO_POINTER(imgid));
+  GList *undo = NULL;
+  char *ckey = g_strdup_printf("%d", md->key);
+
+  // keep the stored pairs of every other key; this key is replaced wholesale
+  GList *after = NULL;
+  GList *before = dt_metadata_get_list_id(imgid);
+  for(GList *b = before; b && b->next; b = b->next->next)
+  {
+    if(!g_strcmp0((const char *)b->data, ckey)) continue;
+    after = g_list_append(after, g_strdup((const char *)b->data));
+    after = g_list_append(after, g_strdup((const char *)b->next->data));
+  }
+  for(const GList *v = values; v; v = v->next)
+  {
+    after = g_list_append(after, g_strdup(ckey));
+    after = g_list_append(after,
+                          g_strdup(_cleanup_metadata_value((const char *)v->data)));
+  }
+  g_list_free_full(before, g_free);
+  g_free(ckey);
+
+  _metadata_execute(imgs, after, &undo, FALSE, DT_MA_SET);
+
+  g_list_free_full(after, g_free);
+  g_list_free(imgs);
+}
+
 void dt_metadata_set_list(const GList *imgs, GList *key_value, const gboolean undo_on)
 {
   GList *metadata = NULL;
