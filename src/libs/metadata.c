@@ -503,6 +503,10 @@ static void _cancel_button_clicked(GtkButton *button,
   gtk_window_set_focus(GTK_WINDOW(dt_ui_main_window(darktable.gui->ui)), NULL);
 }
 
+static gboolean _textview_focus(GtkWidget *widget,
+                                GtkDirectionType d,
+                                gpointer user_data);
+
 static gboolean _key_pressed_cb(GtkEventControllerKey *controller,
                                    guint keyval,
                                    guint keycode,
@@ -529,6 +533,20 @@ static gboolean _key_pressed_cb(GtkEventControllerKey *controller,
         return TRUE;
       }
       break;
+    case GDK_KEY_Tab:
+    case GDK_KEY_ISO_Left_Tab:
+      // consume tab here: a move-focus handler returning TRUE stops the
+      // signal but not the window's own focus navigation, which then moved
+      // focus a second time per press and skipped every other entry
+      if(_textview_focus(textview,
+                         keyval == GDK_KEY_ISO_Left_Tab
+                             || (keyval == GDK_KEY_Tab
+                                 && dt_modifier_is(state, GDK_SHIFT_MASK))
+                             ? GTK_DIR_TAB_BACKWARD
+                             : GTK_DIR_TAB_FORWARD,
+                         self))
+        return TRUE;
+      break;
     default:
       break;
   }
@@ -548,13 +566,22 @@ static gboolean _key_pressed_cb(GtkEventControllerKey *controller,
 #endif
 }
 
+static void _update_layout(dt_lib_module_t *self);
+
 static gboolean _textview_focus(GtkWidget *widget,
                                 GtkDirectionType d,
                                 gpointer user_data)
 {
+  // rebuild the chain on every tab: a definition can be hidden or rows
+  // added since the last pass, and a stale chain links rows that are no
+  // longer focusable, grabbing an invisible widget instead
+  _update_layout(user_data);
   GtkWidget *target = g_object_get_data
     (G_OBJECT(widget),
      d == GTK_DIR_TAB_FORWARD ? "meta_next" : "meta_prev");
+  // rows without a chain entry (added moments ago, or a layout pass still
+  // due) fall through to GTK's own tab navigation instead of grabbing NULL
+  if(!GTK_IS_WIDGET(target)) return FALSE;
   gtk_widget_grab_focus(target);
   return TRUE;
 }
@@ -568,8 +595,6 @@ static void _update_layout(dt_lib_module_t *self)
 {
   dt_lib_metadata_t *d = self->data;
 
-  GtkWidget *first = NULL, *previous = NULL;
-
   dt_pthread_mutex_lock(&darktable.metadata_threadsafe);
   for(GList *iter = dt_metadata_get_list(); iter; iter = iter->next)
   {
@@ -582,8 +607,14 @@ static void _update_layout(dt_lib_module_t *self)
     {
       GtkWidget *lb_cell = gtk_grid_get_child_at(GTK_GRID(d->grid), 0, row);
       GtkWidget *tv_cell = gtk_grid_get_child_at(GTK_GRID(d->grid), 1, row);
-      // header rows carry no entry cell; nothing to lay out there
-      if(!tv_cell)
+      // header rows park their buttons in the entry column; only a cell
+      // carrying a real textview participates in visibility and the tab
+      // chain, or the buttons masquerade as entry zero and a NULL
+      // textview enters the chain
+      GtkWidget *current = tv_cell
+        ? g_object_get_data(G_OBJECT(tv_cell), "textview")
+        : NULL;
+      if(!current)
       {
         row++;
         continue;
@@ -592,33 +623,55 @@ static void _update_layout(dt_lib_module_t *self)
 
       if(key == metadata->key)
       {
+        // no_show_all so a later show_all() pass (the grid toggles that
+        // flag around rebuilds) does not resurrect rows the definition
+        // hides
+        gtk_widget_set_no_show_all(lb_cell, !visible);
+        gtk_widget_set_no_show_all(tv_cell, !visible);
         gtk_widget_set_visible(lb_cell, visible);
         gtk_widget_set_visible(tv_cell, visible);
 
         GtkWidget *label = g_object_get_data(G_OBJECT(lb_cell), "label");
         gtk_label_set_label(GTK_LABEL(label), metadata->name);
 
-        if(visible)
-        {
-          GtkWidget *current = g_object_get_data(G_OBJECT(tv_cell), "textview");
-          _set_leave_unchanged(GTK_TEXT_VIEW(current), label);
-
-          if(!first) first = previous = current;
-
-          g_object_set_data(G_OBJECT(previous), "meta_next", current);
-          g_object_set_data(G_OBJECT(current), "meta_prev", previous);
-
-          g_object_set_data(G_OBJECT(current), "meta_next", first);
-          g_object_set_data(G_OBJECT(first), "meta_prev", current);
-
-          previous = current;
-        }
+        if(visible) _set_leave_unchanged(GTK_TEXT_VIEW(current), label);
         break;
       }
       row++;
     }
   }
   dt_pthread_mutex_unlock(&darktable.metadata_threadsafe);
+
+  // tab chain over every visible entry cell in grid order: the instance
+  // rows of a family and rows added at runtime chain like any other entry,
+  // which the old per-definition chaining left out and tabbing into them
+  // then grabbed focus of a NULL widget
+  GtkWidget *first = NULL, *previous = NULL;
+  for(int row = 0; row < d->num_grid_rows; row++)
+  {
+    GtkWidget *tv_cell = gtk_grid_get_child_at(GTK_GRID(d->grid), 1, row);
+    GtkWidget *current = tv_cell
+        ? g_object_get_data(G_OBJECT(tv_cell), "textview")
+        : NULL;
+    // test the cell, not the textview: hiding a definition hides the
+    // scrolled window, and a child's own visible flag stays TRUE under a
+    // hidden parent, which would keep hidden rows in the chain
+    if(!current || !gtk_widget_get_visible(tv_cell)) continue;
+
+    if(!first)
+    {
+      first = previous = current;
+      continue;
+    }
+    g_object_set_data(G_OBJECT(previous), "meta_next", current);
+    g_object_set_data(G_OBJECT(current), "meta_prev", previous);
+    previous = current;
+  }
+  if(first)
+  {
+    g_object_set_data(G_OBJECT(previous), "meta_next", first);
+    g_object_set_data(G_OBJECT(first), "meta_prev", previous);
+  }
 }
 
 void gui_reset(dt_lib_module_t *self)
@@ -784,7 +837,8 @@ static GtkTextView *_add_grid_row(dt_metadata_t *metadata, int row,
   gtk_text_view_set_accepts_tab(GTK_TEXT_VIEW(textview), FALSE);
   gtk_widget_add_events(textview, GDK_FOCUS_CHANGE_MASK | GDK_ENTER_NOTIFY_MASK);
   dt_gui_connect_key(textview, _key_pressed_cb, self);
-  g_signal_connect(textview, "focus", G_CALLBACK(_textview_focus), self);
+  // tab navigation runs from the key controller above, which can consume
+  // the event; see _key_pressed_cb
   GtkGestureSingle *secondary = dt_gui_connect_click(textview, _textview_secondary_pressed,
                                                      NULL, self);
   gtk_gesture_single_set_button(secondary, GDK_BUTTON_SECONDARY);
@@ -844,6 +898,7 @@ static void _group_remove_clicked(GtkButton *button, dt_lib_module_t *self)
       break;
     }
   }
+  _update_layout(self);
 }
 
 // + appends one empty instance at the end of the family's block: one new row
@@ -914,6 +969,7 @@ static void _group_add_clicked(GtkButton *button, dt_lib_module_t *self)
   }
 
   if(first_new) gtk_widget_grab_focus(GTK_WIDGET(first_new));
+  _update_layout(self);
 }
 
 // inserts one section header row at `row` and returns the row the member rows
@@ -1136,6 +1192,9 @@ static void _rebuild_rows(dt_lib_module_t *self)
 
   gtk_widget_show_all(d->grid);
   gtk_widget_set_no_show_all(d->grid, TRUE);
+  // the show_all above re-shows every row; re-apply definition visibility
+  // and the tab chain to the fresh widgets
+  _update_layout(self);
 }
 
 static void _toggled_callback(gchar *path_str,
@@ -1332,6 +1391,7 @@ static void _fill_grid(dt_lib_module_t *self)
 
   gtk_widget_show_all(d->grid);
   gtk_widget_set_no_show_all(d->grid, TRUE);
+  _update_layout(self);
   dt_lib_gui_queue_update(self);
 }
 
