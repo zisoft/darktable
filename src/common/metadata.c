@@ -634,32 +634,74 @@ GList *dt_metadata_get(const dt_imgid_t imgid,
   return g_list_reverse(result);  // list was built in reverse order, so un-reverse it
 }
 
+// pairs are (key, value); keys present in `metadata` have their stored
+// values replaced wholesale by the incoming ones, other keys are untouched.
+// this is what makes editing one of several values for a key safe: the
+// untouched siblings ride along in the incoming set instead of being
+// compared per key (the first-match replace this replaces dropped whichever
+// pair happened to come first). incoming pairs are deduplicated, since the
+// unique index rejects an insert statement containing the same (id, key,
+// value) tuple twice.
 static void _metadata_add_metadata_to_list(GList **list,
                                            const GList *metadata)
 {
-  const GList *m = metadata;
-  while(m)
+  GHashTable *replaced_keys = g_hash_table_new(g_str_hash, g_str_equal);
+  GList *incoming = NULL;
+
+  for(const GList *m = metadata; m && m->next; m = g_list_next(m->next))
   {
-    GList *m2 = g_list_next(m);
-    GList *same_key = _list_find_custom(*list, m->data);
-    GList *same2 = g_list_next(same_key);
-    gboolean different_value = FALSE;
-    if(same_key) different_value = g_strcmp0(same2->data, m2->data);
-    if(same_key && different_value)
+    const char *key = (const char *)m->data;
+    const char *value = (const char *)m->next->data;
+    g_hash_table_add(replaced_keys, (gpointer)key);
+
+    gboolean dup = FALSE;
+    for(const GList *i = incoming; i && i->next; i = g_list_next(i->next))
+      if(!g_strcmp0((const char *)i->data, key)
+         && !g_strcmp0((const char *)i->next->data, value))
+      {
+        dup = TRUE;
+        break;
+      }
+    if(!dup)
     {
-      // same key but different value - replace the old value by the new one
-      g_free(same2->data);
-      same2->data = g_strdup(m2->data);
+      incoming = g_list_append(incoming, (gpointer)m->data);
+      incoming = g_list_append(incoming, (gpointer)m->next->data);
     }
-    else if(!same_key)
-    {
-      // new key for that image - append the new metadata item
-      *list = g_list_append(*list, g_strdup(m->data));
-      *list = g_list_append(*list, g_strdup(m2->data));
-    }
-    m = g_list_next(m);
-    m = g_list_next(m);
   }
+
+  // drop the stored pairs of every replaced key. g_list_free() frees the
+  // whole chain from the node onward, so each removed node is detached
+  // (next = NULL) before it is freed, or the survivors get freed with it
+  GList **lpp = list;
+  while(*lpp)
+  {
+    GList *cur = *lpp;
+    if(g_hash_table_contains(replaced_keys, (const char *)cur->data))
+    {
+      GList *vnode = cur->next;
+      *lpp = vnode ? vnode->next : NULL;
+      g_free(cur->data);
+      if(vnode)
+      {
+        g_free(vnode->data);
+        vnode->next = NULL;
+        g_list_free(vnode);
+      }
+      cur->next = NULL;
+      g_list_free(cur);
+    }
+    else
+      lpp = &(cur->next);
+  }
+
+  for(const GList *i = incoming; i && i->next; i = g_list_next(i->next))
+  {
+    *list = g_list_append(*list, g_strdup((const char *)i->data));
+    *list = g_list_append(*list, g_strdup((const char *)i->next->data));
+  }
+
+  g_list_free(incoming);
+  g_hash_table_unref(replaced_keys);
 }
 
 static void _metadata_remove_metadata_from_list(GList **list,
@@ -872,7 +914,8 @@ GList *dt_metadata_get_counts(const char *images)
                           "SELECT key, value, COUNT(id)"
                           " FROM main.meta_data"
                           " WHERE id IN (%s)"
-                          " GROUP BY key, value",
+                          " GROUP BY key, value"
+                          " ORDER BY key, MIN(rowid)",
                           images);
   // clang-format on
   DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db), query, -1, &stmt, NULL);
