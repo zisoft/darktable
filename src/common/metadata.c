@@ -19,12 +19,14 @@
 #include "common/metadata.h"
 #include "common/debug.h"
 #include "common/collection.h"
+#include "common/database.h"
 #include "common/undo.h"
 #include "common/grouping.h"
 #include "control/conf.h"
 #include "views/view.h"
 #include "control/signal.h"
 
+#include <sqlite3.h>
 #include <stdlib.h>
 
 static GList *_metadata_list = NULL;
@@ -323,32 +325,58 @@ static GList *_list_find_custom(GList *list, gpointer data)
   return NULL;
 }
 
-// the lists alternate (key, value); a value is stored at most once per
-// image (the unique index includes value), so an undo diff is a set
-// difference over pairs, not a per-key comparison
-static gboolean _list_find_pair(const GList *pairs, const char *key, const char *value)
+// the lists alternate (key, value); a value can be stored more than once
+// per image (bag items repeat), so an undo diff is a multiplicity-aware
+// comparison over pairs, not a set difference
+static int _list_count_pair(const GList *pairs, const char *key, const char *value)
 {
+  int n = 0;
   for(const GList *i = pairs; i && i->next; i = g_list_next(i->next))
   {
-    if(!g_strcmp0(i->data, key) && !g_strcmp0(i->next->data, value)) return TRUE;
+    if(!g_strcmp0(i->data, key) && !g_strcmp0(i->next->data, value)) n++;
   }
-  return FALSE;
+  return n;
 }
 
 static gchar *_get_tb_removed_metadata_string_values(GList *before, GList *after)
 {
-  // an OR-chain of (key, value) predicates; an empty value is always removed
+  // an OR-chain of predicates; an empty value is always removed. identical
+  // stored rows cannot be addressed by value, so a surplus of stored copies
+  // over wanted copies is deleted by rowid, lowest first
   GString *expr = g_string_new(NULL);
+  GHashTable *emitted = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
   for(GList *b = before; b && b->next; b = g_list_next(b->next))
   {
     const char *key = (char *)b->data;
     const char *value = (char *)b->next->data;
-    if(_list_find_pair(after, key, value) && value[0]) continue;
-    char *escaped = sqlite3_mprintf("%q", value);
-    g_string_append_printf(expr, "%s(key = %s AND value = '%s')",
-                           expr->len > 0 ? " OR " : "", key, escaped);
-    sqlite3_free(escaped);
+    if(!value[0])
+    {
+      g_string_append_printf(expr, "%s(key = %s AND value = '')",
+                             expr->len > 0 ? " OR " : "", key);
+      continue;
+    }
+    const char *id = g_strdup_printf("%s\x1f%s", key, value);
+    if(g_hash_table_contains(emitted, id))
+    {
+      g_free((gpointer)id);
+      continue;
+    }
+    const int surplus =
+        _list_count_pair(before, key, value) - _list_count_pair(after, key, value);
+    if(surplus > 0)
+    {
+      g_hash_table_add(emitted, (gpointer)id);
+      char *escaped = sqlite3_mprintf("%q", value);
+      g_string_append_printf(expr,
+                             "%s(key = %s AND rowid IN (SELECT rowid FROM main.meta_data"
+                             " WHERE key = %s AND value = '%s' ORDER BY rowid LIMIT %d))",
+                             expr->len > 0 ? " OR " : "", key, key, escaped, surplus);
+      sqlite3_free(escaped);
+    }
+    else
+      g_free((gpointer)id);
   }
+  g_hash_table_destroy(emitted);
   if(expr->len == 0)
   {
     g_string_free(expr, TRUE);
@@ -362,17 +390,36 @@ static gchar *_get_tb_added_metadata_string_values(const dt_imgid_t imgid,
                                                    GList *after)
 {
   GString *list = g_string_new(NULL);
+  // consume stored pairs: a wanted copy matching a stored one is already
+  // stored, only copies beyond that are inserted; an empty value never goes in
+  GHashTable *remaining = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
   for(GList *a = after; a && a->next; a = g_list_next(a->next))
   {
     const char *key = (char *)a->data;
     const char *value = (char *)a->next->data;
-    // a pair already stored is not added again; an empty value never goes in
-    if(_list_find_pair(before, key, value) || !value[0]) continue;
+    if(!value[0]) continue;
+    char *id = g_strdup_printf("%s\x1f%s", key, value);
+    gint *rem = g_hash_table_lookup(remaining, id);
+    if(!rem)
+    {
+      rem = g_new(gint, 1);
+      *rem = _list_count_pair(before, key, value);
+      g_hash_table_replace(remaining, id, rem);
+      id = NULL;
+    }
+    if(*rem > 0)
+    {
+      (*rem)--;
+      g_free(id);
+      continue;
+    }
     char *escaped = sqlite3_mprintf("%q", value);
     g_string_append_printf(list, "%s(%d, %s, '%s')",
                            list->len > 0 ? "," : "", GPOINTER_TO_INT(imgid), key, escaped);
     sqlite3_free(escaped);
+    g_free(id);
   }
+  g_hash_table_destroy(remaining);
   if(list->len == 0)
   {
     g_string_free(list, TRUE);
@@ -401,7 +448,11 @@ static void _bulk_add_metadata(gchar *metadata_list)
     sqlite3_stmt *stmt;
     gchar *query = g_strdup_printf("INSERT INTO main.meta_data (id, key, value) VALUES %s", metadata_list);
     DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db), query, -1, &stmt, NULL);
-    sqlite3_step(stmt);
+    const int rc = sqlite3_step(stmt);
+    if(rc != SQLITE_DONE)
+      dt_print(DT_DEBUG_ALWAYS,
+               "[metadata] could not store metadata rows: %s",
+               sqlite3_errmsg(dt_database_get(darktable.db)));
     sqlite3_finalize(stmt);
     g_free(query);
   }
@@ -651,22 +702,10 @@ static void _metadata_add_metadata_to_list(GList **list,
   for(const GList *m = metadata; m && m->next; m = g_list_next(m->next))
   {
     const char *key = (const char *)m->data;
-    const char *value = (const char *)m->next->data;
     g_hash_table_add(replaced_keys, (gpointer)key);
 
-    gboolean dup = FALSE;
-    for(const GList *i = incoming; i && i->next; i = g_list_next(i->next))
-      if(!g_strcmp0((const char *)i->data, key)
-         && !g_strcmp0((const char *)i->next->data, value))
-      {
-        dup = TRUE;
-        break;
-      }
-    if(!dup)
-    {
-      incoming = g_list_append(incoming, (gpointer)m->data);
-      incoming = g_list_append(incoming, (gpointer)m->next->data);
-    }
+    incoming = g_list_append(incoming, (gpointer)m->data);
+    incoming = g_list_append(incoming, (gpointer)m->next->data);
   }
 
   // drop the stored pairs of every replaced key. g_list_free() frees the

@@ -148,7 +148,10 @@ static GtkTextView *_get_textview_from_grid_at_row(const uint32_t row, dt_lib_mo
   return textview;
 }
 
-static void _textbuffer_changed(GtkTextBuffer *buffer, dt_lib_module_t *self)
+// the apply button follows two kinds of edit: text that differs from what is
+// stored, and rows marked for removal. only the first emits a buffer change,
+// so removals have to refresh the button themselves
+static void _update_apply_button(dt_lib_module_t *self)
 {
   dt_lib_metadata_t *d = (dt_lib_metadata_t *)self->data;
   DT_GUARD_GUI_UPDATE();
@@ -166,6 +169,11 @@ static void _textbuffer_changed(GtkTextBuffer *buffer, dt_lib_module_t *self)
   }
 
   gtk_widget_set_sensitive(d->button_box, changed);
+}
+
+static void _textbuffer_changed(GtkTextBuffer *buffer, dt_lib_module_t *self)
+{
+  _update_apply_button(self);
 }
 
 static GtkTextView *_get_textview_by_key(const uint32_t key,
@@ -328,14 +336,17 @@ void gui_update(dt_lib_module_t *self)
 
       GList *texts = g_hash_table_lookup(d->metadata_texts, GINT_TO_POINTER(c->key));
       // append, not prepend: the query orders values by first insertion, and
-      // that is the order the xmp writer pairs Bag items in
-      texts = g_list_append(texts, g_strdup(c->value));
+      // that is the order the xmp writer pairs Bag items in. the query groups
+      // by value, so a value stored more than once arrives with a count and
+      // has to arrive that many times or the instance rows misalign
+      for(int rep = 0; rep < c->count; rep++)
+        texts = g_list_append(texts, g_strdup(c->value));
       g_hash_table_replace(d->metadata_texts,
                            GINT_TO_POINTER(c->key),
                            texts);
       g_hash_table_replace(d->metadata_counts,
                            GINT_TO_POINTER(c->key),
-                           GINT_TO_POINTER((c->count == imgs_count) ? 2 : 1));
+                           GINT_TO_POINTER((c->count >= imgs_count) ? 2 : 1));
     }
     g_list_free_full(counts, dt_metadata_count_free);
   }
@@ -452,6 +463,23 @@ static void _write_metadata(dt_lib_module_t *self)
     _append_kv(&key_value, r->tagname, g_strdup(r->text));
   }
 
+  // a key whose every row was removed gets no pair from the loop above;
+  // set_list replaces a key's values only when the key appears at all, so
+  // send one empty value to wipe its stored ones
+  const GList *akeys = g_hash_table_get_keys(active);
+  for(const GList *ak = akeys; ak; ak = ak->next)
+  {
+    gboolean present = FALSE;
+    for(GList *it = key_value; it && it->next; it = it->next->next)
+      if(!g_strcmp0((const gchar *)it->data, (const gchar *)ak->data))
+      {
+        present = TRUE;
+        break;
+      }
+    // the cleanup below frees every value node, so the empty value has to
+    // be heap-allocated like the others, not a string literal
+    if(!present) _append_kv(&key_value, (const gchar *)ak->data, g_strdup(""));
+  }
   g_hash_table_unref(active);
   for(GList *it = rows; it; it = it->next)
   {
@@ -461,10 +489,17 @@ static void _write_metadata(dt_lib_module_t *self)
   }
   g_list_free(rows);
 
+  // the metadata-changed signal below is raised synchronously and the panel's
+  // own handler frees d->last_act_on when every row looks clean, so the ids
+  // are copied here and the copy handed to set_list and the synch alike
+  GList *act_on = NULL;
   if(key_value && d->last_act_on)
+    for(GList *i = d->last_act_on; i; i = i->next)
+      act_on = g_list_append(act_on, i->data);
+  if(act_on)
   {
     dt_gui_cursor_set_busy();
-    dt_metadata_set_list(d->last_act_on, key_value, TRUE);
+    dt_metadata_set_list(act_on, key_value, TRUE);
 
     // NOTE: we free only one item out of two
     for(GList *l = key_value; l; l = l->next->next)
@@ -474,8 +509,9 @@ static void _write_metadata(dt_lib_module_t *self)
     DT_CONTROL_SIGNAL_RAISE(DT_SIGNAL_MOUSE_OVER_IMAGE_CHANGE);
     DT_CONTROL_SIGNAL_RAISE(DT_SIGNAL_METADATA_CHANGED, DT_METADATA_SIGNAL_NEW_VALUE);
 
-    dt_image_synch_xmps(d->last_act_on);
+    dt_image_synch_xmps(act_on);
     dt_gui_cursor_clear_busy();
+    g_list_free(act_on);
   }
 
   g_list_free(d->last_act_on);
@@ -898,7 +934,45 @@ static void _group_remove_clicked(GtkButton *button, dt_lib_module_t *self)
       break;
     }
   }
+
+  // an empty group whose last row was taken away leaves the header behind;
+  // nothing to group anymore, so the header goes too
+  const char *fam = g_object_get_data(G_OBJECT(button), "family");
+  for(unsigned int row = 0; row < d->num_grid_rows; row++)
+  {
+    GtkWidget *hcell = gtk_grid_get_child_at(GTK_GRID(d->grid), 0, row);
+    if(!hcell) continue;
+    const char *hfam = g_object_get_data(G_OBJECT(hcell), "family");
+    if(!hfam || !fam || g_strcmp0(hfam, fam) != 0) continue;
+    if(GPOINTER_TO_INT(g_object_get_data(G_OBJECT(hcell), "instance")) != instance)
+      continue;
+    gboolean any = FALSE;
+    for(GList *m = members; m && !any; m = m->next)
+    {
+      const dt_metadata_t *member = m->data;
+      for(unsigned int row2 = 0; row2 < d->num_grid_rows && !any; row2++)
+      {
+        GtkWidget *cell = gtk_grid_get_child_at(GTK_GRID(d->grid), 1, row2);
+        if(!cell) continue;
+        GtkTextView *tv = g_object_get_data(G_OBJECT(cell), "textview");
+        if(!tv) continue;
+        if(GPOINTER_TO_INT(g_object_get_data(G_OBJECT(tv), "key")) != member->key)
+          continue;
+        if(GPOINTER_TO_INT(g_object_get_data(G_OBJECT(tv), "instance")) != instance)
+          continue;
+        any = TRUE;
+      }
+    }
+    if(!any)
+    {
+      gtk_grid_remove_row(GTK_GRID(d->grid), row);
+      d->num_grid_rows--;
+      break;
+    }
+  }
+
   _update_layout(self);
+  _update_apply_button(self);
 }
 
 // + appends one empty instance at the end of the family's block: one new row
@@ -1022,6 +1096,7 @@ static int _struct_header_row(dt_lib_metadata_t *d,
                            g_list_copy((GList *)members),
                            (GDestroyNotify)g_list_free);
     g_object_set_data(G_OBJECT(header), "rem_btn", btn_rem);
+    g_object_set_data(G_OBJECT(header), "instance", GINT_TO_POINTER(instance));
     gtk_widget_set_sensitive(btn_rem, can_remove);
     g_signal_connect(btn_add, "clicked", G_CALLBACK(_group_add_clicked), self);
     g_signal_connect(btn_rem, "clicked", G_CALLBACK(_group_remove_clicked), self);
@@ -1128,9 +1203,10 @@ static void _emit_metadata_rows(dt_lib_module_t *self)
             d->metadata_texts, GINT_TO_POINTER(((dt_metadata_t *)m->data)->key)),
             instance) != NULL;
 
+      const gboolean with_buttons = multi && d->act_on_count == 1;
       row = _struct_header_row(d, header_name, family, row,
-                               (multi && d->act_on_count == 1) ? members : NULL,
-                               instance, has_value, self);
+                               with_buttons ? members : NULL,
+                               instance, with_buttons, self);
 
       for(const GList *m = members; m; m = m->next)
       {
@@ -1140,7 +1216,6 @@ static void _emit_metadata_rows(dt_lib_module_t *self)
         const GList *texts = g_hash_table_lookup(
             d->metadata_texts, GINT_TO_POINTER(member->key));
         const GList *node = g_list_nth((GList *)texts, instance);
-
         GtkTextView *tv = _add_grid_row((dt_metadata_t *)member, row++,
                                         instance, self);
         _fill_one_textview(tv, count, node ? (const char *)node->data : NULL,
