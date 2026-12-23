@@ -663,6 +663,36 @@ void gui_update(dt_lib_module_t *self)
     goto fill_minuses;
   }
 
+  // the plan carries every stored occurrence; the view shows one row per tag,
+  // so stack the occurrences of each key into its value: the repetitions stay
+  // visible without changing the row structure the lua api and the
+  // preferences index into
+  gchar *idstr = g_strdup_printf("%d", img->id);
+  dt_pthread_mutex_lock(&darktable.metadata_threadsafe);
+  GList *counts = dt_metadata_get_counts(idstr);
+  GList *plan = dt_metadata_plan(counts, 1, NULL);
+  dt_pthread_mutex_unlock(&darktable.metadata_threadsafe);
+  g_free(idstr);
+
+  GHashTable *stacks = g_hash_table_new_full(NULL, NULL, NULL, g_free);
+  for(GList *p = plan; p; p = p->next)
+  {
+    const dt_metadata_plan_row_t *r = p->data;
+    if(r->kind == DT_MD_PLAN_FAMILY || !r->has_value) continue;
+
+    GString *s = g_hash_table_lookup(stacks, GINT_TO_POINTER(r->key));
+    if(!s)
+    {
+      s = g_string_new(NULL);
+      g_hash_table_replace(stacks, GINT_TO_POINTER(r->key), s);
+    }
+    else
+      g_string_append_c(s, '\n');
+    g_string_append(s, r->value);
+  }
+  g_list_free_full(counts, dt_metadata_count_free);
+  g_list_free_full(plan, dt_metadata_plan_free);
+
   // Update the metadata values
   for(int32_t md = 0; md < md_xmp_metadata + d->metadata_count; md++)
   {
@@ -1045,7 +1075,6 @@ void gui_update(dt_lib_module_t *self)
       if(md - md_xmp_metadata <= d->metadata_count)
       {
         uint32_t i = 0;
-        dt_pthread_mutex_lock(&darktable.metadata_threadsafe);
         dt_metadata_t *metadata = NULL;
         for(GList *iter = dt_metadata_get_list(); iter; iter = iter->next)
         {
@@ -1063,20 +1092,21 @@ void gui_update(dt_lib_module_t *self)
 
         if(metadata)
         {
-          GList *res = dt_metadata_get(img->id, metadata->tagname, NULL);
-          if(res)
+          const GString *stack =
+              g_hash_table_lookup(stacks, GINT_TO_POINTER(metadata->key));
+          if(stack && stack->len)
           {
-            g_strlcpy(text, (char *)res->data, sizeof(text));
+            g_strlcpy(text, stack->str, sizeof(text));
             _filter_non_printable(text, sizeof(text));
-            g_list_free_full(res, &g_free);
           }
         }
-        dt_pthread_mutex_unlock(&darktable.metadata_threadsafe);
       }
       _metadata_update_value(md, text, self);
     }
   }
   dt_image_cache_read_release(img);
+
+  g_hash_table_destroy(stacks);
 
   g_free(skip);
 
@@ -1186,9 +1216,13 @@ static void _lib_metadata_refill_grid(dt_lib_module_t *self)
     gtk_widget_set_tooltip_text(w_value, tooltip);
 
     const int i = m->index;
-    gtk_label_set_ellipsize(GTK_LABEL(w_value),
-                            i == md_exif_model || i == md_exif_lens || i == md_exif_maker
-                            ? PANGO_ELLIPSIZE_END : PANGO_ELLIPSIZE_MIDDLE);
+    if(i >= md_xmp_metadata)
+      // stacked occurrences need their lines; an ellipsis would eat them
+      gtk_label_set_ellipsize(GTK_LABEL(w_value), PANGO_ELLIPSIZE_NONE);
+    else
+      gtk_label_set_ellipsize(GTK_LABEL(w_value),
+                              i == md_exif_model || i == md_exif_lens || i == md_exif_maker
+                              ? PANGO_ELLIPSIZE_END : PANGO_ELLIPSIZE_MIDDLE);
     if(i == md_internal_filmroll)
     {
       // film roll jump to:
