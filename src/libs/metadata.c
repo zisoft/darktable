@@ -15,6 +15,7 @@
     You should have received a copy of the GNU General Public License
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
+#include "bauhaus/bauhaus.h"
 #include "common/metadata.h"
 #include "common/iptc_reference.h"
 #include "common/collection.h"
@@ -1955,6 +1956,165 @@ void set_preferences(GMenu *menu, GActionGroup *action_group, dt_lib_module_t *s
   g_menu_append(menu, _("preferences..."), "presets.preferences");
 }
 
+#define METADATA_HEIGHT_CONF "plugins/lighttable/metadata/windowheight"
+
+// the scroller keeps the stored height as its size request until the user
+// drags the grip to a new one; 0 means "grow with the content" and lets
+// the dock scroll, the old panel behaviour
+static void _apply_stored_height(GtkScrolledWindow *sw)
+{
+  const gint saved = dt_conf_get_int(METADATA_HEIGHT_CONF);
+
+  if(saved > 0)
+  {
+    gtk_scrolled_window_set_propagate_natural_height(sw, FALSE);
+    gint old = 0;
+    gtk_widget_get_size_request(GTK_WIDGET(sw), NULL, &old);
+    if(old != saved) gtk_widget_set_size_request(GTK_WIDGET(sw), -1, saved);
+  }
+  else
+  {
+    gtk_scrolled_window_set_propagate_natural_height(sw, TRUE);
+    gint old = -1;
+    gtk_widget_get_size_request(GTK_WIDGET(sw), NULL, &old);
+    if(old != -1) gtk_widget_set_size_request(GTK_WIDGET(sw), -1, -1);
+  }
+}
+
+static gboolean _panel_height_draw(GtkWidget *w, cairo_t *cr, gpointer user_data)
+{
+  (void)w;
+  (void)cr;
+  _apply_stored_height(GTK_SCROLLED_WINDOW(user_data));
+  return FALSE;
+}
+
+typedef struct dt_meta_grip_t
+{
+  GtkScrolledWindow *sw;
+  gboolean dragging;
+  gboolean hover;
+} dt_meta_grip_t;
+
+static void _grip_set_hover(GtkWidget *w, dt_meta_grip_t *g, const gboolean hover)
+{
+  if(g->hover == hover) return;
+  g->hover = hover;
+  dt_gui_cursor_set(w, hover ? "ns-resize" : NULL, "meta-grip");
+  gtk_widget_queue_draw(w);
+}
+
+// the grip is an invisible strip below the content, like the resize wrap's
+// bottom band: hover paints the bar, a press on it drags the stored height
+static void _grip_button_pressed(GtkGestureSingle *gesture, int n_press, double x,
+                                 double y, gpointer user_data)
+{
+  (void)n_press;
+  (void)x;
+  (void)y;
+  if(gtk_gesture_single_get_current_button(gesture) != GDK_BUTTON_PRIMARY) return;
+
+  dt_meta_grip_t *g = user_data;
+  dt_gui_claim(gesture);
+  g->dragging = TRUE;
+  _grip_set_hover(dt_gui_get_widget(gesture), g, TRUE);
+}
+
+static void _grip_button_released(GtkGestureSingle *gesture, int n_press, double x,
+                                  double y, gpointer user_data)
+{
+  (void)gesture;
+  (void)n_press;
+  (void)x;
+  (void)y;
+  ((dt_meta_grip_t *)user_data)->dragging = FALSE;
+}
+
+static void _grip_drag_begin(GtkGestureDrag *drag, double x, double y, gpointer user_data)
+{
+  (void)drag;
+  (void)x;
+  (void)y;
+  (void)user_data;
+}
+
+static void _grip_drag_end(GtkGestureDrag *drag, double x, double y, gpointer user_data)
+{
+  (void)drag;
+  (void)x;
+  (void)y;
+  (void)user_data;
+}
+
+static void _grip_drag_update(GtkGestureDrag *drag, double x, double y, gpointer user_data)
+{
+  (void)x;
+  (void)drag;
+  dt_meta_grip_t *g = user_data;
+
+  // absolute, like the resize wrap: the height follows the pointer against
+  // the fixed panel top. y is relative to the grip, and the grip rides the
+  // scroller's bottom edge, so the scroller's allocated height plus y
+  // locates the pointer in panel coordinates; for a still pointer the two
+  // motions cancel and the target stays put
+  GtkAllocation alloc;
+  gtk_widget_get_allocation(GTK_WIDGET(g->sw), &alloc);
+
+  const gint pointer_top = alloc.height + (gint)y;
+  const gint height =
+      CLAMP(pointer_top + DT_RESIZE_HANDLE_SIZE / 2, 0, DT_PIXEL_APPLY_DPI(1000));
+  if(dt_conf_get_int(METADATA_HEIGHT_CONF) == height) return;
+
+  dt_conf_set_int(METADATA_HEIGHT_CONF, height);
+  _apply_stored_height(g->sw);
+}
+
+static void _grip_motion(GtkEventControllerMotion *controller, double x, double y,
+                         gpointer user_data)
+{
+  (void)x;
+  (void)y;
+  (void)controller;
+  (void)user_data;
+}
+
+static void _grip_enter(GtkEventControllerMotion *controller, double x, double y,
+                        gpointer user_data)
+{
+  (void)x;
+  (void)y;
+  (void)controller;
+  dt_meta_grip_t *g = user_data;
+  if(!g->dragging) _grip_set_hover(dt_gui_get_widget(controller), g, TRUE);
+}
+
+static void _grip_leave(GtkEventControllerMotion *controller, gpointer user_data)
+{
+  (void)controller;
+  dt_meta_grip_t *g = user_data;
+  if(!g->dragging) _grip_set_hover(dt_gui_get_widget(controller), g, FALSE);
+}
+
+static gboolean _grip_draw(GtkWidget *w, cairo_t *cr, gpointer user_data)
+{
+  (void)w;
+  dt_meta_grip_t *g = user_data;
+  if(!g->hover) return FALSE;
+
+  GtkAllocation allocation;
+  gtk_widget_get_allocation(w, &allocation);
+
+  gdk_cairo_set_source_rgba(cr, g->dragging
+                                ? &darktable.bauhaus->color_fg_hover
+                                : &darktable.bauhaus->color_fg_insensitive);
+  cairo_move_to(cr, allocation.width / 8 * 3, allocation.height / 2.0);
+  cairo_line_to(cr, allocation.width / 8 * 5, allocation.height / 2.0);
+  cairo_set_line_width(cr, DT_RESIZE_HANDLE_SIZE / 2);
+  cairo_stroke(cr);
+
+  return FALSE;
+}
+
 void gui_init(dt_lib_module_t *self)
 {
   dt_lib_metadata_t *d = calloc(1, sizeof(dt_lib_metadata_t));
@@ -1975,10 +2135,39 @@ void gui_init(dt_lib_module_t *self)
   d->cancel_button = dt_action_button_new(self, N_("cancel"), _cancel_button_clicked, self,
                                          _("ignore changed metadata"), 0, 0);
   d->button_box = dt_gui_hbox(d->apply_button, d->cancel_button);
-  // the grid scrolls with the dock like every other module panel; a
-  // user-settable panel height belongs in a change of its own once it
-  // can be tested by hand, not through screenshots
-  self->widget = dt_gui_vbox(grid, d->button_box);
+  // the content scrolls inside the panel and the height the user sets sticks
+  // until the grip moves it; the grid sits start-aligned in its box so the
+  // viewport's surplus stays empty space below the rows instead of
+  // stretching every entry. the shared resize wrap was tried first: its
+  // per-draw rounding and clamp against wrapping content turns these rows
+  // into a layout feedback loop
+  GtkWidget *content = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+  gtk_box_pack_start(GTK_BOX(content), grid, FALSE, FALSE, 0);
+  // a lone non-expanding child sits wherever the box's surplus policy puts
+  // it, which centred the rows; an expanding spacer takes the surplus so
+  // the rows stay at the top and the empty space lands below them
+  GtkWidget *spacer = gtk_drawing_area_new();
+  gtk_box_pack_start(GTK_BOX(content), spacer, TRUE, TRUE, 0);
+  gtk_widget_set_valign(grid, GTK_ALIGN_START);
+  gtk_widget_set_valign(content, GTK_ALIGN_START);
+  GtkWidget *scroller = gtk_scrolled_window_new(NULL, NULL);
+  gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroller),
+                                 GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+  gtk_container_add(GTK_CONTAINER(scroller), content);
+  g_signal_connect(G_OBJECT(content), "draw", G_CALLBACK(_panel_height_draw), scroller);
+
+  GtkWidget *grip = gtk_event_box_new();
+  gtk_widget_set_size_request(grip, -1, DT_PIXEL_APPLY_DPI(10));
+  dt_meta_grip_t *grip_data = g_new0(dt_meta_grip_t, 1);
+  grip_data->sw = GTK_SCROLLED_WINDOW(scroller);
+  g_object_set_data_full(G_OBJECT(grip), "meta-grip", grip_data, g_free);
+  dt_gui_connect_click(grip, _grip_button_pressed, _grip_button_released, grip_data);
+  dt_gui_connect_drag(grip, _grip_drag_begin, _grip_drag_end, _grip_drag_update,
+                      grip_data);
+  dt_gui_connect_motion(grip, _grip_motion, _grip_enter, _grip_leave, grip_data);
+  g_signal_connect(G_OBJECT(grip), "draw", G_CALLBACK(_grip_draw), grip_data);
+
+  self->widget = dt_gui_vbox(scroller, grip, d->button_box);
   _fill_grid(self);
 
   /* lets signup for mouse over image change signals */
