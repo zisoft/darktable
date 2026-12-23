@@ -71,19 +71,24 @@ static gboolean _find_metadata_iter_per_text(GtkTreeModel *model, GtkTreeIter *i
 }
 
 // add selected metadata tag to formula list
-static void _add_selected_metadata(gchar *tagname, dt_lib_export_metadata_t *d)
+static void _add_selected_metadata(GList *tags, dt_lib_export_metadata_t *d)
 {
-  GtkTreeIter iter;
-  if(!_find_metadata_iter_per_text(GTK_TREE_MODEL(d->liststore), NULL, DT_LIB_EXPORT_METADATA_COL_XMP, tagname))
+  for(GList *item = tags; item; item = g_list_next(item))
   {
-    gtk_list_store_insert_with_values(d->liststore, &iter, -1,
-                       DT_LIB_EXPORT_METADATA_COL_XMP, tagname,
-                       DT_LIB_EXPORT_METADATA_COL_FORMULA, "",
-                       -1);
-    GtkTreeSelection *selection = gtk_tree_view_get_selection(d->view);
-    gtk_tree_selection_select_iter(selection, &iter);
+    const dt_metadata_tag_t *tag = item->data;
+
+    GtkTreeIter iter;
+    if(!_find_metadata_iter_per_text(GTK_TREE_MODEL(d->liststore), NULL, DT_LIB_EXPORT_METADATA_COL_XMP, tag->tagname))
+    {
+      gtk_list_store_insert_with_values(d->liststore, &iter, -1,
+                         DT_LIB_EXPORT_METADATA_COL_XMP, tag->tagname,
+                         DT_LIB_EXPORT_METADATA_COL_FORMULA, "",
+                         -1);
+      GtkTreeSelection *selection = gtk_tree_view_get_selection(d->view);
+      gtk_tree_selection_select_iter(selection, &iter);
+    }
   }
-  g_free(tagname);
+  dt_metadata_tag_list_free(tags);
 }
 
 // choice of a metadata tag
@@ -92,11 +97,25 @@ static void _metadata_activated(GtkTreeView *tree_view,
                                 GtkTreeViewColumn *column,
                                 dt_lib_export_metadata_t *d)
 {
-  gchar *tagname = dt_metadata_tags_get_selected();
-  _add_selected_metadata(tagname, d);
+  _add_selected_metadata(dt_metadata_tags_get_selected(), d);
 }
 
 // dialog to add metadata tag into the formula list
+// "add" keeps the dialog open; "done" or closing the window destroys it. a
+// response handler rather than a gtk_dialog_run() re-run loop, which hangs on
+// re-show when the retained selection is a struct header row
+static void _add_tag_dialog_response(GtkDialog *dialog, GtkResponseType response, gpointer user_data)
+{
+  // "add" adds and keeps the dialog open; "done" adds then closes. duplicates
+  // are a no-op (skipped if the tag is already in the table), so finishing
+  // right after an add does not double-insert
+  if(response == GTK_RESPONSE_ACCEPT || response == GTK_RESPONSE_NONE)
+    _add_selected_metadata(dt_metadata_tags_get_selected(), (dt_lib_export_metadata_t *)user_data);
+
+  if(response != GTK_RESPONSE_ACCEPT)
+    gtk_widget_destroy(GTK_WIDGET(dialog));
+}
+
 static void _add_tag_button_clicked(GtkButton *button, dt_lib_export_metadata_t *d)
 {
   GtkWidget *dialog = dt_metadata_tags_dialog(d->dialog, _metadata_activated, d);
@@ -105,13 +124,8 @@ static void _add_tag_button_clicked(GtkButton *button, dt_lib_export_metadata_t 
   dt_osx_disallow_fullscreen(dialog);
 #endif
 
+  g_signal_connect(dialog, "response", G_CALLBACK(_add_tag_dialog_response), d);
   gtk_widget_show_all(dialog);
-  while(gtk_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_ACCEPT)
-  {
-    gchar *tagname = dt_metadata_tags_get_selected();
-    _add_selected_metadata(tagname, d);
-  }
-  gtk_widget_destroy(dialog);
 }
 
 static void _remove_tag_from_list(dt_lib_export_metadata_t *d)

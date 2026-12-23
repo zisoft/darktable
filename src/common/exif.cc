@@ -222,6 +222,10 @@ static void _get_xmp_structs(GList **taglist)
                          creator_contact_info_fields,
                          sizeof(creator_contact_info_fields) / sizeof(creator_contact_info_fields[0]),
                          "Xmp.iptc.CreatorContactInfo/Iptc4xmpCore:Ci%s,XmpText");
+
+  // LocationCreated/LocationShown are not registered: the IPTC standard
+  // defines them as a Bag of Location structs, so writing a single struct
+  // would violate the schema until multi-value support exists
 }
 
 /*
