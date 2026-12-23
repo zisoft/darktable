@@ -150,6 +150,39 @@ GList *dt_metadata_get_list_id(const dt_imgid_t imgid); // libs/image.c
 GList *dt_metadata_get_counts(const char *images); // libs/metadata.c
 void dt_metadata_count_free(gpointer data);
 
+/** The row plan both metadata panels render: gathered definitions keep struct
+    families contiguous, family members run instance-major so a group reads as
+    a record, and plain multi-occurrence tags repeat per stored value while a
+    single image is shown. One grammar, two faces: the editor wraps the rows in
+    editable widgets, the information view shows them as static pairs. */
+typedef enum dt_metadata_plan_kind_t
+{
+  DT_MD_PLAN_TAG = 0,
+  DT_MD_PLAN_FAMILY,
+  DT_MD_PLAN_MEMBER
+} dt_metadata_plan_kind_t;
+
+typedef struct dt_metadata_plan_row_t
+{
+  dt_metadata_plan_kind_t kind;
+  uint32_t key;             // 0 on family headers
+  dt_metadata_t *def;          // the definition this row renders; NULL on headers
+  char *name;               // display name of the row
+  char *value;              // the stored value, NULL where there is none
+  gboolean has_value;
+  int count;                // stored occurrences of the key, editor semantics
+  int instance;             // family rows: the instance index; else 0
+  gboolean multi;           // may hold several stored values; drives the buttons
+  char *family;             // family prefix on header rows, NULL elsewhere
+} dt_metadata_plan_row_t;
+
+/** The rows for the given counts (dt_metadata_get_counts over the acting
+    images) and image count; visible_keys NULL shows every tag, otherwise only
+    the listed keys. Free with g_list_free_full(plan, dt_metadata_plan_free). */
+GList *dt_metadata_plan(const GList *counts, const int imgs_count,
+                        GHashTable *visible_keys);
+void dt_metadata_plan_free(gpointer data);
+
 /** Get all versions of an image, by version, as dt_metadata_version_t.
     Free with g_list_free_full(list, dt_metadata_version_free). */
 GList *dt_metadata_get_versions(const dt_filmid_t film_id, const char *filename); // libs/duplicate.c
