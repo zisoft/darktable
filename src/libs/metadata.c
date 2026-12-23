@@ -188,7 +188,11 @@ static GtkTextView *_get_textview_by_key(const uint32_t key,
   {
     GtkWidget *cell = gtk_grid_get_child_at(GTK_GRID(d->grid), 1, row);
     if(!cell) continue;
-    const uint32_t metadata_key = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(cell), "key"));
+    // cells without a "key" (struct header rows park their buttons in this
+    // column) would read as key 0 and swallow the lookup of that key
+    const gpointer keydata = g_object_get_data(G_OBJECT(cell), "key");
+    if(!keydata) continue;
+    const uint32_t metadata_key = GPOINTER_TO_UINT(keydata);
     if(metadata_key == key)
     {
       GtkTextView *textview = g_object_get_data(G_OBJECT(cell), "textview");
@@ -723,6 +727,7 @@ void gui_reset(dt_lib_module_t *self)
     if(!metadata->internal && metadata->visible)
     {
       GtkTextView *textview = _get_textview_by_key(metadata->key, self);
+      if(!textview) continue;
       GtkTextBuffer *buffer = gtk_text_view_get_buffer(textview);
       gtk_text_buffer_set_text(buffer, "", -1);
     }
@@ -1310,6 +1315,46 @@ static void _plain_add_clicked(GtkButton *button, dt_lib_module_t *self)
 
 // emits every grid row. plain keys keep one row each, plus one row per further
 // stored value on a single-image selection. multi-occurrence struct families
+// the panel renders one group per contiguous run of a struct family, so a
+// display order that interleaves other keys between the members of one
+// family would tear its groups apart. the definitions are therefore walked
+// with each family's members gathered at the position of its first member,
+// in their display order inside the family; the shared list keeps the
+// user's true order for the preferences dialog
+static GPtrArray *_gathered_definitions(void)
+{
+  GHashTable *blocks = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+  GPtrArray *block_order = g_ptr_array_new();
+  for(GList *i = dt_metadata_get_list(); i; i = i->next)
+  {
+    dt_metadata_t *md = i->data;
+    const char *slash = strchr(md->tagname, '/');
+    char *fam = slash ? g_strndup(md->tagname, slash - md->tagname)
+                      : g_strdup(md->tagname);
+    GPtrArray *members = g_hash_table_lookup(blocks, fam);
+    if(!members)
+    {
+      members = g_ptr_array_new();
+      g_hash_table_replace(blocks, g_strdup(fam), members);
+      g_ptr_array_add(block_order, members);
+    }
+    g_ptr_array_add(members, md);
+    g_free(fam);
+  }
+
+  GPtrArray *out = g_ptr_array_new();
+  for(guint b = 0; b < block_order->len; b++)
+  {
+    GPtrArray *members = block_order->pdata[b];
+    for(guint m = 0; m < members->len; m++)
+      g_ptr_array_add(out, members->pdata[m]);
+    g_ptr_array_free(members, TRUE);
+  }
+  g_ptr_array_free(block_order, TRUE);
+  g_hash_table_destroy(blocks);
+  return out;
+}
+
 // become instance-major: one header plus one row per member per instance, so
 // a group reads as a record, members are the columns and the instances the
 // rows. shared by both fill paths
@@ -1319,12 +1364,13 @@ static void _emit_metadata_rows(dt_lib_module_t *self)
 
   int row = 0;
   dt_pthread_mutex_lock(&darktable.metadata_threadsafe);
-  for(GList *iter = dt_metadata_get_list(); iter;)
+  GPtrArray *defs = _gathered_definitions();
+  for(guint k = 0; k < defs->len;)
   {
-    dt_metadata_t *metadata = (dt_metadata_t *)iter->data;
+    dt_metadata_t *metadata = defs->pdata[k];
     if(metadata->internal)
     {
-      iter = iter->next;
+      k++;
       continue;
     }
 
@@ -1354,18 +1400,22 @@ static void _emit_metadata_rows(dt_lib_module_t *self)
         }
       }
       if(multi) _refresh_plain_family_buttons(self, metadata->key);
-      iter = iter->next;
+      k++;
       continue;
     }
 
     // the contiguous run of one family: its members are the record's columns
     GList *members = NULL;
     int instances = 1;
-    GList *run_start = iter;
-    for(GList *it = run_start; it; it = it->next)
+    guint k2 = k;
+    for(; k2 < defs->len;)
     {
-      dt_metadata_t *member = (dt_metadata_t *)it->data;
-      if(member->internal) continue;
+      dt_metadata_t *member = defs->pdata[k2];
+      if(member->internal)
+      {
+        k2++;
+        continue;
+      }
       const char *s = strchr(member->tagname, '/');
       if(!s || strncmp(member->tagname, metadata->tagname,
                        slash - metadata->tagname) != 0)
@@ -1378,6 +1428,7 @@ static void _emit_metadata_rows(dt_lib_module_t *self)
         const int len = g_list_length((GList *)texts);
         if(len > instances) instances = len;
       }
+      k2++;
     }
 
     dt_ipmd_tag_info_t info = { 0 };
@@ -1424,22 +1475,9 @@ static void _emit_metadata_rows(dt_lib_module_t *self)
     g_list_free(members);
     g_free(family);
 
-    iter = run_start;
-    while(iter)
-    {
-      dt_metadata_t *member = (dt_metadata_t *)iter->data;
-      if(member->internal)
-      {
-        iter = iter->next;
-        continue;
-      }
-      const char *s = strchr(member->tagname, '/');
-      if(!s || strncmp(member->tagname, metadata->tagname,
-                       slash - metadata->tagname) != 0)
-        break;
-      iter = iter->next;
-    }
+    k = k2;
   }
+  g_ptr_array_free(defs, TRUE);
   dt_pthread_mutex_unlock(&darktable.metadata_threadsafe);
 }
 
@@ -2294,6 +2332,9 @@ void *get_params(dt_lib_module_t *self, int *size)
       continue;
 
     GtkTextView *textview = _get_textview_by_key(metadata->key, self);
+    // a key without a rendered row (panel not filled yet, grid mid-rebuild)
+    // has nothing to persist; the lookup would hand NULL to the buffer calls
+    if(!textview) continue;
     GtkTextBuffer *buffer = gtk_text_view_get_buffer(textview);
     GtkTextIter start, end;
     gtk_text_buffer_get_bounds(buffer, &start, &end);
