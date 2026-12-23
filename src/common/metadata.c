@@ -323,64 +323,62 @@ static GList *_list_find_custom(GList *list, gpointer data)
   return NULL;
 }
 
+// the lists alternate (key, value); a value is stored at most once per
+// image (the unique index includes value), so an undo diff is a set
+// difference over pairs, not a per-key comparison
+static gboolean _list_find_pair(const GList *pairs, const char *key, const char *value)
+{
+  for(const GList *i = pairs; i && i->next; i = g_list_next(i->next))
+  {
+    if(!g_strcmp0(i->data, key) && !g_strcmp0(i->next->data, value)) return TRUE;
+  }
+  return FALSE;
+}
+
 static gchar *_get_tb_removed_metadata_string_values(GList *before, GList *after)
 {
-  GList *b = before;
-  GList *a = after;
-  gchar *metadata_list = NULL;
-
-  while(b)
+  // an OR-chain of (key, value) predicates; an empty value is always removed
+  GString *expr = g_string_new(NULL);
+  for(GList *b = before; b && b->next; b = g_list_next(b->next))
   {
-    GList *same_key = _list_find_custom(a, b->data);
-    GList *b2 = g_list_next(b);
-    gboolean different_value = FALSE;
-    const char *value = (char *)b2->data; // if empty we can remove it
-    if(same_key)
-    {
-      GList *same2 = g_list_next(same_key);
-      different_value = g_strcmp0(same2->data, b2->data);
-    }
-    if(!same_key || different_value || !value[0])
-    {
-      dt_util_str_cat(&metadata_list, "%d,", atoi(b->data));
-    }
-    b = g_list_next(b);
-    b = g_list_next(b);
+    const char *key = (char *)b->data;
+    const char *value = (char *)b->next->data;
+    if(_list_find_pair(after, key, value) && value[0]) continue;
+    char *escaped = sqlite3_mprintf("%q", value);
+    g_string_append_printf(expr, "%s(key = %s AND value = '%s')",
+                           expr->len > 0 ? " OR " : "", key, escaped);
+    sqlite3_free(escaped);
   }
-  if(metadata_list) metadata_list[strlen(metadata_list) - 1] = '\0';
-  return metadata_list;
+  if(expr->len == 0)
+  {
+    g_string_free(expr, TRUE);
+    return NULL;
+  }
+  return g_string_free(expr, FALSE);
 }
 
 static gchar *_get_tb_added_metadata_string_values(const dt_imgid_t imgid,
                                                    GList *before,
                                                    GList *after)
 {
-  GList *b = before;
-  GList *a = after;
-  gchar *metadata_list = NULL;
-
-  while(a)
+  GString *list = g_string_new(NULL);
+  for(GList *a = after; a && a->next; a = g_list_next(a->next))
   {
-    GList *same_key = _list_find_custom(b, a->data);
-    GList *a2 = g_list_next(a);
-    gboolean different_value = FALSE;
-    const char *value = (char *)a2->data; // if empty we don't add it to database
-    if(same_key)
-    {
-      GList *same2 = g_list_next(same_key);
-      different_value = g_strcmp0(same2->data, a2->data);
-    }
-    if((!same_key || different_value) && value[0])
-    {
-      char *escaped_text = sqlite3_mprintf("%q", value);
-      dt_util_str_cat(&metadata_list, "(%d,%d,'%s'),", GPOINTER_TO_INT(imgid), atoi(a->data), escaped_text);
-      sqlite3_free(escaped_text);
-    }
-    a = g_list_next(a);
-    a = g_list_next(a);
+    const char *key = (char *)a->data;
+    const char *value = (char *)a->next->data;
+    // a pair already stored is not added again; an empty value never goes in
+    if(_list_find_pair(before, key, value) || !value[0]) continue;
+    char *escaped = sqlite3_mprintf("%q", value);
+    g_string_append_printf(list, "%s(%d, %s, '%s')",
+                           list->len > 0 ? "," : "", GPOINTER_TO_INT(imgid), key, escaped);
+    sqlite3_free(escaped);
   }
-  if(metadata_list) metadata_list[strlen(metadata_list) - 1] = '\0';
-  return metadata_list;
+  if(list->len == 0)
+  {
+    g_string_free(list, TRUE);
+    return NULL;
+  }
+  return g_string_free(list, FALSE);
 }
 
 static void _bulk_remove_metadata(const dt_imgid_t imgid, const gchar *metadata_list)
@@ -388,7 +386,7 @@ static void _bulk_remove_metadata(const dt_imgid_t imgid, const gchar *metadata_
   if(dt_is_valid_imgid(imgid) && metadata_list)
   {
     sqlite3_stmt *stmt;
-    gchar *query = g_strdup_printf("DELETE FROM main.meta_data WHERE id = %d AND key IN (%s)", imgid, metadata_list);
+    gchar *query = g_strdup_printf("DELETE FROM main.meta_data WHERE id = %d AND (%s)", imgid, metadata_list);
     DT_DEBUG_SQLITE3_PREPARE_V2(dt_database_get(darktable.db), query, -1, &stmt, NULL);
     sqlite3_step(stmt);
     sqlite3_finalize(stmt);

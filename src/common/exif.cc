@@ -224,9 +224,28 @@ static void _get_xmp_structs(GList **taglist)
                          sizeof(creator_contact_info_fields) / sizeof(creator_contact_info_fields[0]),
                          "Xmp.iptc.CreatorContactInfo/Iptc4xmpCore:Ci%s,XmpText");
 
-  // LocationCreated/LocationShown are not registered: the IPTC standard
-  // defines them as a Bag of Location structs, so writing a single struct
-  // would violate the schema until multi-value support exists
+  // LocationCreated/LocationShown are Bag-format properties; withheld while
+  // the writer could only emit a single struct, which violated the schema.
+  // _xmp_set_metadata_value() now writes indexed Bag members, so they are
+  // registered again. GPS members carry exif: ids inside the struct.
+  const char *location_fields[] =
+    {
+      "iptcExt:City", "iptcExt:CountryCode", "iptcExt:CountryName",
+      "iptcExt:LocationId", "iptcExt:LocationName", "iptcExt:ProvinceState",
+      "iptcExt:Sublocation", "iptcExt:WorldRegion",
+      "exif:GPSAltitude", "exif:GPSAltitudeRef", "exif:GPSLatitude",
+      "exif:GPSLongitude"
+    };
+
+  _add_xmp_struct_fields(taglist,
+                         location_fields,
+                         sizeof(location_fields) / sizeof(location_fields[0]),
+                         "Xmp.iptcExt.LocationCreated/%s,XmpText");
+
+  _add_xmp_struct_fields(taglist,
+                         location_fields,
+                         sizeof(location_fields) / sizeof(location_fields[0]),
+                         "Xmp.iptcExt.LocationShown/%s,XmpText");
 }
 
 /*
