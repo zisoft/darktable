@@ -1221,27 +1221,30 @@ static void _refresh_plain_family_buttons(dt_lib_module_t *self, const int key)
   dt_metadata_t *metadata = dt_metadata_get_metadata_by_keyid(key);
   if(!metadata) return;
 
-  int rows[128];
-  int n = 0;
-  for(unsigned int row = 0; row < d->num_grid_rows && n < 128; row++)
+  int last_plain_row = -1;
+  // no fixed row array: a keyword list of any length must keep its buttons.
+  // the last occurrence row takes the +, every row the -; two grid scans
+  for(unsigned int row = 0; row < d->num_grid_rows; row++)
   {
     GtkWidget *cell = gtk_grid_get_child_at(GTK_GRID(d->grid), 1, row);
     if(!cell) continue;
     GtkTextView *tv = g_object_get_data(G_OBJECT(cell), "textview");
     if(!tv) continue;
     if(GPOINTER_TO_INT(g_object_get_data(G_OBJECT(tv), "key")) != key) continue;
-    rows[n++] = (int)row;
+    last_plain_row = (int)row;
   }
+  if(last_plain_row < 0) return;
 
-  for(int i = 0; i < n; i++)
+  for(unsigned int row = 0; row < d->num_grid_rows; row++)
   {
-    GtkWidget *cell = gtk_grid_get_child_at(GTK_GRID(d->grid), 1, rows[i]);
+    GtkWidget *cell = gtk_grid_get_child_at(GTK_GRID(d->grid), 1, row);
     if(!cell) continue;
     GtkTextView *tv = g_object_get_data(G_OBJECT(cell), "textview");
     if(!tv) continue;
+    if(GPOINTER_TO_INT(g_object_get_data(G_OBJECT(tv), "key")) != key) continue;
     const int occurrence =
         GPOINTER_TO_INT(g_object_get_data(G_OBJECT(tv), "occurrence"));
-    _set_row_buttons(self, rows[i], metadata, occurrence, i == n - 1);
+    _set_row_buttons(self, (int)row, metadata, occurrence, (int)row == last_plain_row);
   }
 }
 
@@ -1281,7 +1284,11 @@ static void _plain_add_clicked(GtkButton *button, dt_lib_module_t *self)
   if(!metadata) return;
 
   int family_end = -1;
-  int count = 0;
+  // the new row numbers past the highest occurrence on screen, not past the
+  // row count: deleting a middle row lowers the count and would hand the new
+  // row a number an existing row still carries, and the remove handler keys
+  // off that number
+  int max_occ = -1;
   for(unsigned int row = 0; row < d->num_grid_rows; row++)
   {
     GtkWidget *cell = gtk_grid_get_child_at(GTK_GRID(d->grid), 1, row);
@@ -1292,14 +1299,16 @@ static void _plain_add_clicked(GtkButton *button, dt_lib_module_t *self)
        != metadata->key)
       continue;
     family_end = (int)row;
-    count++;
+    const int occ = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(tv), "occurrence"));
+    if(occ > max_occ) max_occ = occ;
   }
   if(family_end < 0) return;
 
   family_end++;
-  GtkTextView *tv = _add_grid_row(metadata, family_end, count, self);
-  g_object_set_data(G_OBJECT(tv), "occurrence", GINT_TO_POINTER(count));
-  _fill_one_textview(tv, count, NULL, FALSE);
+  const int occurrence = max_occ + 1;
+  GtkTextView *tv = _add_grid_row(metadata, family_end, occurrence, self);
+  g_object_set_data(G_OBJECT(tv), "occurrence", GINT_TO_POINTER(occurrence));
+  _fill_one_textview(tv, occurrence, NULL, FALSE);
   _refresh_plain_family_buttons(self, metadata->key);
   _update_layout(self);
   gtk_widget_grab_focus(GTK_WIDGET(tv));
@@ -1383,7 +1392,7 @@ static void _emit_metadata_rows(dt_lib_module_t *self)
     g_hash_table_replace(occurrences, GINT_TO_POINTER(r->key),
                          GINT_TO_POINTER(occurrence + 1));
 
-    GtkTextView *tv = _add_grid_row((dt_metadata_t *)r->def, row++, 0, self);
+    GtkTextView *tv = _add_grid_row((dt_metadata_t *)r->def, row++, occurrence, self);
     g_object_set_data(G_OBJECT(tv), "occurrence", GINT_TO_POINTER(occurrence));
     _fill_one_textview(tv, r->count, r->value, r->has_value);
     if(r->multi && d->act_on_count == 1) _refresh_plain_family_buttons(self, r->key);
