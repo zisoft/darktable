@@ -106,7 +106,6 @@ static GOnce _load_once = G_ONCE_INIT;
 
 static gboolean _iptc_reference_load(void)
 {
-  if(ipmd_top_table) return TRUE;
 
   char datadir[PATH_MAX] = { 0 };
   dt_loc_get_datadir(datadir, sizeof(datadir));
