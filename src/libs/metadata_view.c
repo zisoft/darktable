@@ -257,6 +257,13 @@ static void _lib_metadata_init_queue(dt_lib_module_t *self)
   d->metadata = g_list_reverse(d->metadata);
 }
 
+// the stacked value cells are GStrings; g_free on them would release the
+// struct and leak the buffer behind it
+static void _free_gstring(gpointer s)
+{
+  g_string_free((GString *)s, TRUE);
+}
+
 // helper which eliminates non-printable characters from a string
 // strings which are already in valid UTF-8 are retained.
 static void _filter_non_printable(char *string,
@@ -674,7 +681,7 @@ void gui_update(dt_lib_module_t *self)
   dt_pthread_mutex_unlock(&darktable.metadata_threadsafe);
   g_free(idstr);
 
-  GHashTable *stacks = g_hash_table_new_full(NULL, NULL, NULL, g_free);
+  GHashTable *stacks = g_hash_table_new_full(NULL, NULL, NULL, _free_gstring);
   for(GList *p = plan; p; p = p->next)
   {
     const dt_metadata_plan_row_t *r = p->data;
