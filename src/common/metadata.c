@@ -896,7 +896,10 @@ static void _metadata_execute(const GList *imgs,
         // keeps a re-read of the same xmp a no-op without collapsing the
         // duplicates a bag legitimately carries
         undometadata->after = g_list_copy_deep(undometadata->before, (GCopyFunc)g_strdup, NULL);
-        GHashTable *seen_pairs = g_hash_table_new(g_str_hash, g_str_equal);
+        // the pair strings are the keys: they need a destroy notify, and the
+        // counts are plain integers held in the pointer, so not a value one
+        GHashTable *seen_pairs =
+            g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
         for(const GList *m = metadata; m && m->next; m = m->next->next)
         {
           const char *key = (const char *)m->data;
