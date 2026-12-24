@@ -99,7 +99,12 @@ static GHashTable *_get_ipmd_table(JsonObject *start_obj, const gchar *identifie
   return table;
 }
 
-gboolean dt_iptc_reference_ensure_loaded(void)
+// the tables below are process-global and parsed once; several threads
+// (gui, metadata-locked callers) can reach the first use at the same time,
+// so the load runs under a g_once
+static GOnce _load_once = G_ONCE_INIT;
+
+static gboolean _iptc_reference_load(void)
 {
   if(ipmd_top_table) return TRUE;
 
@@ -132,7 +137,8 @@ gboolean dt_iptc_reference_ensure_loaded(void)
   JsonObject *root_obj = json_node_get_object(root);
 
   // a file that parses but lacks the expected sections would leave the tables
-  // empty; bail out so the next call retries the load
+  // empty; bail out so the reference resolves to nothing instead of to
+  // half-built tables
   if(!root_obj
      || !json_object_get_member(root_obj, "et_topnoprefix")
      || !json_object_get_member(root_obj, "ipmd_top")
@@ -206,6 +212,20 @@ gboolean dt_iptc_reference_ensure_loaded(void)
   g_free(full_path);
 
   return TRUE;
+}
+
+static gpointer _iptc_reference_load_once(gpointer data)
+{
+  _iptc_reference_load();
+  return NULL;
+}
+
+gboolean dt_iptc_reference_ensure_loaded(void)
+{
+  // one attempt per process: a missing or malformed reference file is a
+  // packaging fault, and retrying on every call would only spam the log
+  g_once(&_load_once, _iptc_reference_load_once, NULL);
+  return ipmd_top_table != NULL;
 }
 
 GHashTable *dt_iptc_reference_tops(void)
