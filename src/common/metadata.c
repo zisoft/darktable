@@ -790,9 +790,7 @@ GList *dt_metadata_get(const dt_imgid_t imgid,
 // this is what makes editing one of several values for a key safe: the
 // untouched siblings ride along in the incoming set instead of being
 // compared per key (the first-match replace this replaces dropped whichever
-// pair happened to come first). incoming pairs are deduplicated, since the
-// unique index rejects an insert statement containing the same (id, key,
-// value) tuple twice.
+// pair happened to come first).
 static void _metadata_add_metadata_to_list(GList **list,
                                            const GList *metadata)
 {
@@ -891,19 +889,27 @@ static void _metadata_execute(const GList *imgs,
       case DT_MA_APPEND:
         // unlike DT_MA_ADD this keeps the stored values of a key: an import
         // delivers one pair per bag item and must not let item n wipe item
-        // n-1. a pair already stored is skipped, so re-reading the same xmp
-        // does not accumulate copies
+        // n-1. the stored rows cover the first stored occurrence of a pair;
+        // further items of the same pair inside this batch are distinct rows
+        // and must survive, so an occurrence is skipped only while the batch
+        // has seen fewer of this pair than the store already holds. that
+        // keeps a re-read of the same xmp a no-op without collapsing the
+        // duplicates a bag legitimately carries
         undometadata->after = g_list_copy_deep(undometadata->before, (GCopyFunc)g_strdup, NULL);
+        GHashTable *seen_pairs = g_hash_table_new(g_str_hash, g_str_equal);
         for(const GList *m = metadata; m && m->next; m = m->next->next)
         {
-          if(_list_count_pair(undometadata->after, (const char *)m->data,
-                              (const char *)m->next->data))
+          const char *key = (const char *)m->data;
+          const char *value = (const char *)m->next->data;
+          char *pair = g_strdup_printf("%s\x1f%s", key, value);
+          const int seen = GPOINTER_TO_INT(g_hash_table_lookup(seen_pairs, pair));
+          g_hash_table_replace(seen_pairs, pair, GINT_TO_POINTER(seen + 1));
+          if(seen < _list_count_pair(undometadata->before, key, value))
             continue;
-          undometadata->after = g_list_append(undometadata->after,
-                                              g_strdup((const char *)m->data));
-          undometadata->after = g_list_append(undometadata->after,
-                                              g_strdup((const char *)m->next->data));
+          undometadata->after = g_list_append(undometadata->after, g_strdup(key));
+          undometadata->after = g_list_append(undometadata->after, g_strdup(value));
         }
+        g_hash_table_destroy(seen_pairs);
         break;
       case DT_MA_REMOVE:
         undometadata->after = g_list_copy_deep(undometadata->before, (GCopyFunc)g_strdup, NULL);
